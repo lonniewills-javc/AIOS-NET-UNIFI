@@ -174,6 +174,49 @@ class ClientInventoryTests(unittest.TestCase):
         self.assertEqual(result["connectedClientCount"], 2)
         self.assertTrue(result["clientInventory"]["collectionComplete"])
 
+    def test_inventory_only_uses_overview_pages_and_preserves_associations(self):
+        client = UniFi("https://example.com/integration/v1", "test")
+        pages = [
+            {"data": INVENTORY_DEVICES, "totalCount": 2},
+            {"data": [client_row()], "totalCount": 2, "offset": 0, "count": 1},
+            {"data": [client_row(2, "WIRED", SWITCH_ID)], "totalCount": 2, "offset": 1, "count": 1},
+        ]
+        with patch.object(client, "get", side_effect=pages) as get:
+            result = client.snapshot("site", include_clients=True, inventory_only=True)
+        self.assertEqual([(call.args[0], call.kwargs) for call in get.call_args_list], [
+            ("/sites/site/devices", {"offset": 0, "limit": 100}),
+            ("/sites/site/clients", {"offset": 0, "limit": 100}),
+            ("/sites/site/clients", {"offset": 1, "limit": 100}),
+        ])
+        self.assertEqual(result["collectionScope"], "inventory-only")
+        self.assertEqual(result["devices"], INVENTORY_DEVICES)
+        self.assertEqual(result["connectedClientCount"], 2)
+        self.assertEqual(result["clientInventory"]["returnedClientCount"], 2)
+        self.assertTrue(result["clientInventory"]["collectionComplete"])
+        self.assertTrue(result["clientInventory"]["associationsComplete"])
+        self.assertFalse(result["partial"])
+        self.assertEqual([row["association"]["kind"] for row in result["clients"]],
+                         ["access-point", "wired-uplink"])
+        self.assertEqual([row["association"]["deviceId"] for row in result["clients"]],
+                         [AP_ID, SWITCH_ID])
+        self.assertNotIn("sensitive-", json.dumps(result))
+
+    def test_inventory_only_does_not_implicitly_include_client_identities(self):
+        client = UniFi("https://example.com/integration/v1", "test")
+        with patch.object(client, "get", side_effect=[
+            {"data": INVENTORY_DEVICES, "totalCount": 2},
+            {"data": [client_row()], "totalCount": 1},
+        ]) as get:
+            result = client.snapshot("site", inventory_only=True)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(result["collectionScope"], "inventory-only")
+        self.assertEqual(result["connectedClientCount"], 1)
+        self.assertFalse(result["partial"])
+        self.assertNotIn("clients", result)
+        self.assertNotIn("clientInventory", result)
+        self.assertNotIn("Synthetic client", json.dumps(result))
+        self.assertNotIn("sensitive-", json.dumps(result))
+
     def test_later_page_failure_keeps_partial_rows_and_unknown_total(self):
         error = HTTPError("https://example.com/private-credential", 403, "private-response", {}, None)
         for include_clients in (False, True):
@@ -275,8 +318,22 @@ class ClientInventoryTests(unittest.TestCase):
                 patch("unifi_diagnostics.UniFi") as client_type, patch("sys.stdout", new_callable=io.StringIO):
             client_type.return_value.snapshot.return_value = {"partial": False}
             self.assertEqual(main(), 0)
-            client_type.return_value.snapshot.assert_called_once_with("site", include_clients=True)
+            client_type.return_value.snapshot.assert_called_once_with("site", include_clients=True, inventory_only=False)
         with patch("sys.argv", ["unifi_diagnostics.py", "sites", "--include-clients"]), \
+                patch("unifi_diagnostics.UniFi") as client_type, patch("sys.stderr", new_callable=io.StringIO), \
+                self.assertRaises(SystemExit) as raised:
+            main()
+        self.assertEqual(raised.exception.code, 2)
+        client_type.assert_not_called()
+
+    def test_cli_inventory_only_is_explicit_and_snapshot_only(self):
+        with patch("sys.argv", ["unifi_diagnostics.py", "snapshot", "--site-id", "site", "--inventory-only", "--include-clients"]), \
+                patch.dict("os.environ", {"UNIFI_API_BASE": "https://example.com/integration/v1", "UNIFI_API_KEY": "test"}), \
+                patch("unifi_diagnostics.UniFi") as client_type, patch("sys.stdout", new_callable=io.StringIO):
+            client_type.return_value.snapshot.return_value = {"collectionScope": "inventory-only", "partial": False}
+            self.assertEqual(main(), 0)
+            client_type.return_value.snapshot.assert_called_once_with("site", include_clients=True, inventory_only=True)
+        with patch("sys.argv", ["unifi_diagnostics.py", "sites", "--inventory-only"]), \
                 patch("unifi_diagnostics.UniFi") as client_type, patch("sys.stderr", new_callable=io.StringIO), \
                 self.assertRaises(SystemExit) as raised:
             main()

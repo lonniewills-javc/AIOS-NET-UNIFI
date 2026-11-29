@@ -75,30 +75,31 @@ class UniFi:
                 return
         raise ValueError("Pagination limit reached")
 
-    def snapshot(self, site_id, include_clients=False):
+    def snapshot(self, site_id, include_clients=False, inventory_only=False):
         site = "/sites/" + quote(site_id, safe="")
         devices = []
         for node in self.pages(site + "/devices"):
             item = {k: node[k] for k in ("id", "name", "model", "state", "firmwareVersion", "features") if k in node}
-            device_path = site + "/devices/" + quote(node["id"], safe="")
-            try:
-                details = self.get(device_path)
-                if not isinstance(details, dict) or not isinstance(details.get("interfaces"), dict):
-                    raise ValueError("Unexpected device details response")
-                item["interfaces"] = sanitize_stats(details["interfaces"])
-            except HTTPError as exc:
-                item["detailsError"] = "HTTP " + str(exc.code)
-            except (URLError, TimeoutError, ValueError):
-                item["detailsError"] = "Unavailable"
-            try:
-                stats = self.get(device_path + "/statistics/latest")
-                item["statistics"] = sanitize_stats(stats)
-                if not has_metric_value(item["statistics"]):
-                    item["statisticsError"] = "No supported statistics returned"
-            except HTTPError as exc:
-                item["statisticsError"] = "HTTP " + str(exc.code)
-            except (URLError, TimeoutError, ValueError):
-                item["statisticsError"] = "Unavailable"
+            if not inventory_only:
+                device_path = site + "/devices/" + quote(node["id"], safe="")
+                try:
+                    details = self.get(device_path)
+                    if not isinstance(details, dict) or not isinstance(details.get("interfaces"), dict):
+                        raise ValueError("Unexpected device details response")
+                    item["interfaces"] = sanitize_stats(details["interfaces"])
+                except HTTPError as exc:
+                    item["detailsError"] = "HTTP " + str(exc.code)
+                except (URLError, TimeoutError, ValueError):
+                    item["detailsError"] = "Unavailable"
+                try:
+                    stats = self.get(device_path + "/statistics/latest")
+                    item["statistics"] = sanitize_stats(stats)
+                    if not has_metric_value(item["statistics"]):
+                        item["statisticsError"] = "No supported statistics returned"
+                except HTTPError as exc:
+                    item["statisticsError"] = "HTTP " + str(exc.code)
+                except (URLError, TimeoutError, ValueError):
+                    item["statisticsError"] = "Unavailable"
             devices.append(item)
         client_count = None
         clients = []
@@ -119,6 +120,8 @@ class UniFi:
         result = {"observedAt": datetime.now(timezone.utc).isoformat(), "siteId": site_id,
                   "devices": devices, "connectedClientCount": client_count,
                   "partial": client_count is None or any("statisticsError" in d or "detailsError" in d for d in devices)}
+        if inventory_only:
+            result["collectionScope"] = "inventory-only"
         if include_clients:
             associations_complete = client_count is not None and all(
                 row["association"]["status"] in {"resolved", "not-applicable"} for row in clients)
@@ -226,9 +229,13 @@ def main():
     parser.add_argument("--site-id")
     parser.add_argument("--include-clients", action="store_true",
                         help="Include private current client names and upstream-device associations")
+    parser.add_argument("--inventory-only", action="store_true",
+                        help="Collect device/client overviews without per-device details or statistics")
     args = parser.parse_args()
     if args.include_clients and args.operation != "snapshot":
         parser.error("--include-clients is only valid with snapshot")
+    if args.inventory_only and args.operation != "snapshot":
+        parser.error("--inventory-only is only valid with snapshot")
     try:
         client = UniFi(os.environ["UNIFI_API_BASE"], os.environ["UNIFI_API_KEY"], os.getenv("UNIFI_CA_FILE"),
                        os.getenv("UNIFI_PRIVATE_CA_COMPAT") == "1")
@@ -237,7 +244,8 @@ def main():
         else:
             if not args.site_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.site_id):
                 parser.error("snapshot requires a valid --site-id")
-            result = client.snapshot(args.site_id, include_clients=args.include_clients)
+            result = client.snapshot(args.site_id, include_clients=args.include_clients,
+                                     inventory_only=args.inventory_only)
         print(json.dumps(result, indent=2))
         return 0
     except HTTPError as exc:
