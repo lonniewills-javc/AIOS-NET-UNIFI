@@ -2,9 +2,9 @@ import json
 import subprocess
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from service import collection_event, collection_request
+from service import Handler, collection_event, collection_request
 from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS
 
 RUN_ID = "UNIFI-" + "a" * 32
@@ -13,6 +13,19 @@ GOOD = {"runId": RUN_ID, "status": "succeeded", "counts": {"deviceCount": 7, "ra
 
 
 class RunnerTests(unittest.TestCase):
+    def test_health_route_returns_only_status_and_source_without_collecting(self):
+        handler = SimpleNamespace(path="/health", respond=Mock())
+        with patch.dict("os.environ", {"COLLECTOR_SOURCE_COMMIT": "a" * 40, "UNIFI_API_KEY": "private-test-value"}), patch("service.probe") as cloud, patch("service.run_bounded") as collect:
+            Handler.do_GET(handler)
+        handler.respond.assert_called_once_with(200, {"status": "ok", "sourceCommit": "a" * 40})
+        cloud.assert_not_called()
+        collect.assert_not_called()
+
+    def test_health_route_does_not_use_a_reserved_suffix(self):
+        handler = SimpleNamespace(path="/healthz", respond=Mock())
+        Handler.do_GET(handler)
+        handler.respond.assert_called_once_with(404, {"error": "Not found"})
+
     def test_hard_timeout_returns_unknown_without_claiming_rollback_or_cancellation(self):
         calls = []
         def execute(command, **kwargs):
