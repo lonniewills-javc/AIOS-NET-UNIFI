@@ -15,7 +15,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 class UniFi:
-    def __init__(self, base, key, ca=None):
+    def __init__(self, base, key, ca=None, private_ca_compat=False):
         parsed = urlsplit(base)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError("Configure an HTTPS API base without credentials or query parameters")
@@ -23,7 +23,15 @@ class UniFi:
             raise ValueError("API base must end in /integration/v1")
         self.base = base.rstrip("/")
         self.key = key
-        self.opener = build_opener(HTTPSHandler(context=ssl.create_default_context(cafile=ca)), NoRedirect())
+        if private_ca_compat and not ca:
+            raise ValueError("Private certificate compatibility requires an explicit trust file")
+        context = ssl.create_default_context(cafile=ca)
+        if private_ca_compat:
+            # Some CloudKey private certificates lack RFC 5280 CA extensions.
+            # Preserve certificate/signature and hostname verification, using
+            # the same OpenSSL compatibility behavior as Python before 3.13.
+            context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        self.opener = build_opener(HTTPSHandler(context=context), NoRedirect())
 
     def get(self, path, **params):
         req = Request(self.base + path + ("?" + urlencode(params) if params else ""),
@@ -52,9 +60,21 @@ class UniFi:
         devices = []
         for node in self.pages(site + "/devices"):
             item = {k: node[k] for k in ("id", "name", "model", "state", "firmwareVersion", "features") if k in node}
+            device_path = site + "/devices/" + quote(node["id"], safe="")
             try:
-                stats = self.get(site + "/devices/" + quote(node["id"], safe="") + "/statistics/latest")
+                details = self.get(device_path)
+                if not isinstance(details, dict) or not isinstance(details.get("interfaces"), dict):
+                    raise ValueError("Unexpected device details response")
+                item["interfaces"] = sanitize_stats(details["interfaces"])
+            except HTTPError as exc:
+                item["detailsError"] = "HTTP " + str(exc.code)
+            except (URLError, TimeoutError, ValueError):
+                item["detailsError"] = "Unavailable"
+            try:
+                stats = self.get(device_path + "/statistics/latest")
                 item["statistics"] = sanitize_stats(stats)
+                if not has_metric_value(item["statistics"]):
+                    item["statisticsError"] = "No supported statistics returned"
             except HTTPError as exc:
                 item["statisticsError"] = "HTTP " + str(exc.code)
             except (URLError, TimeoutError, ValueError):
@@ -67,16 +87,21 @@ class UniFi:
             pass
         return {"observedAt": datetime.now(timezone.utc).isoformat(), "siteId": site_id,
                 "devices": devices, "connectedClientCount": client_count,
-                "partial": client_count is None or any("statisticsError" in d for d in devices)}
+                "partial": client_count is None or any("statisticsError" in d or "detailsError" in d for d in devices)}
 
 # Explicit metric allowlist; never return client identity, IP, MAC, or raw responses.
 METRICS = {"uptimeSec", "uptime", "cpuUtilizationPct", "memoryUtilizationPct",
            "loadAverage1Min", "loadAverage5Min", "loadAverage15Min", "lastHeartbeatAt",
            "nextHeartbeatAt", "txRateBps", "rxRateBps", "txBytes", "rxBytes",
-           "channel", "channelWidth", "frequencyGHz", "frequency", "band", "noise",
+           "channel", "channelWidth", "channelWidthMHz", "wlanStandard",
+           "frequencyGHz", "frequency", "band", "noise",
            "channelUtilizationPct", "interferencePct", "retryPct", "clientCount",
-           "connectedClientCount", "speedMbps", "txRetries", "signalStrengthDbm"}
+           "connectedClientCount", "speedMbps", "maxSpeedMbps", "idx", "state",
+           "txRetries", "txRetriesPct", "signalStrengthDbm"}
 CONTAINERS = {"uplink", "radios", "interfaces", "ports", "radioStatistics", "statistics", "data"}
+STATISTIC_VALUES = METRICS - {"channel", "channelWidth", "channelWidthMHz", "wlanStandard",
+                            "frequencyGHz", "frequency", "band", "idx", "state",
+                            "maxSpeedMbps"}
 def sanitize_stats(value):
     if isinstance(value, list):
         return [sanitize_stats(x) for x in value if isinstance(x, dict)]
@@ -90,13 +115,25 @@ def sanitize_stats(value):
             out[key] = sanitize_stats(item)
     return out
 
+def has_metric_value(value):
+    """Require a measurement, not only radio descriptors; a measured zero is valid."""
+    if isinstance(value, dict):
+        return any((key in STATISTIC_VALUES and isinstance(item, (str, int, float, bool))
+                    and (not isinstance(item, str) or bool(item.strip())))
+                   or (isinstance(item, (dict, list)) and has_metric_value(item))
+                   for key, item in value.items())
+    if isinstance(value, list):
+        return any(has_metric_value(item) for item in value)
+    return False
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["sites", "snapshot"])
     parser.add_argument("--site-id")
     args = parser.parse_args()
     try:
-        client = UniFi(os.environ["UNIFI_API_BASE"], os.environ["UNIFI_API_KEY"], os.getenv("UNIFI_CA_FILE"))
+        client = UniFi(os.environ["UNIFI_API_BASE"], os.environ["UNIFI_API_KEY"], os.getenv("UNIFI_CA_FILE"),
+                       os.getenv("UNIFI_PRIVATE_CA_COMPAT") == "1")
         if args.operation == "sites":
             result = [{k: row[k] for k in ("id", "name") if k in row} for row in client.pages("/sites")]
         else:
@@ -113,3 +150,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
