@@ -1,8 +1,7 @@
 name: UniFi Cloud Run
 on:
-  push:
-    branches: [main]
-    paths: ['diagnostics/**', 'Dockerfile', '.github/workflows/cloud-run.yml']
+  # Cloud host discovery is separate from the governed local RFID01 reader.
+  # Keep deployment explicit while this repository's WIF/secret gates remain unresolved.
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +9,7 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

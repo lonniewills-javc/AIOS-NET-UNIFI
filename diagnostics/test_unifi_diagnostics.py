@@ -1,8 +1,10 @@
+import io
+import json
 import unittest
 import ssl
 from unittest.mock import patch
 from urllib.error import HTTPError
-from unifi_diagnostics import UniFi, sanitize_stats
+from unifi_diagnostics import UniFi, main, private_client_inventory, sanitize_stats
 
 # Relevant fields from the official Network v10.4.57 OpenAPI response shapes:
 # https://developer.ui.com/network/v10.4.57/openapi.json
@@ -92,6 +94,196 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(result["devices"][0]["detailsError"], "HTTP 503")
         self.assertEqual(result["devices"][0]["statistics"], DEVICE_STATISTICS)
 
+# Synthetic values using documented Network v11.0.97 response fields:
+# https://developer.ui.com/network/v11.0.97/openapi.json
+# No controller export or real client identity is used in these fixtures.
+AP_ID = "00000000-0000-4000-8000-000000000001"
+SWITCH_ID = "00000000-0000-4000-8000-000000000002"
+MISSING_ID = "00000000-0000-4000-8000-000000000003"
+INVENTORY_DEVICES = [
+    {"id": AP_ID, "name": "Synthetic AP", "state": "ONLINE", "features": ["accessPoint"]},
+    {"id": SWITCH_ID, "name": "Synthetic switch", "state": "ONLINE", "features": ["switching"]},
+]
+
+def client_row(number=1, kind="WIRELESS", upstream=AP_ID):
+    row = {"id": "10000000-0000-4000-8000-" + str(number).zfill(12),
+           "name": "Synthetic client " + str(number), "type": kind,
+           "connectedAt": "2026-01-01T12:00:00Z",
+           "macAddress": "sensitive-mac-sentinel", "ipAddress": "sensitive-ip-sentinel",
+           "access": {"type": "GUEST", "authorized": True, "token": "sensitive-token-sentinel"},
+           "raw": {"password": "sensitive-password-sentinel"}}
+    if upstream is not None:
+        row["uplinkDeviceId"] = upstream
+    return row
+
+class ClientInventoryTests(unittest.TestCase):
+    def collect(self, pages, include_clients=True, devices=None):
+        devices = INVENTORY_DEVICES if devices is None else devices
+        client = UniFi("https://example.com/integration/v1", "test")
+        client_requests = []
+        pages = iter(pages)
+        def get(path, **params):
+            if path == "/sites/site/devices":
+                return {"data": devices, "totalCount": len(devices)}
+            if path == "/sites/site/clients":
+                client_requests.append(params)
+                page = next(pages)
+                if isinstance(page, Exception):
+                    raise page
+                return page
+            if path.endswith("/statistics/latest"):
+                return {"uptimeSec": 12}
+            if path in {"/sites/site/devices/" + device["id"] for device in devices}:
+                return {"interfaces": {}}
+            self.fail("Unexpected API request")
+        with patch.object(client, "get", side_effect=get):
+            result = client.snapshot("site", include_clients=include_clients)
+        return result, client_requests
+
+    def test_default_stays_aggregate_only(self):
+        result, _ = self.collect([{"data": [client_row()], "totalCount": 1}], include_clients=False)
+        self.assertEqual(set(result), {"observedAt", "siteId", "devices", "connectedClientCount", "partial"})
+        self.assertEqual(result["connectedClientCount"], 1)
+        self.assertFalse(result["partial"])
+        self.assertNotIn("Synthetic client", json.dumps(result))
+        self.assertNotIn("sensitive-", json.dumps(result))
+
+    def test_private_projection_and_exact_ap_or_wired_resolution(self):
+        rows = [client_row(), client_row(2, "WIRED", SWITCH_ID)]
+        result, _ = self.collect([{"data": rows, "totalCount": 2}])
+        wireless, wired = result["clients"]
+        self.assertEqual(set(wireless), {"id", "name", "type", "connectedAt", "uplinkDeviceId", "association"})
+        self.assertEqual(wireless["association"], {
+            "status": "resolved", "kind": "access-point", "deviceId": AP_ID,
+            "deviceName": "Synthetic AP", "deviceState": "ONLINE"})
+        self.assertEqual(wired["association"], {
+            "status": "resolved", "kind": "wired-uplink", "deviceId": SWITCH_ID,
+            "deviceName": "Synthetic switch", "deviceState": "ONLINE"})
+        self.assertEqual(result["clientInventory"], {
+            "coverage": "connected clients reported by this controller",
+            "collectionComplete": True, "associationsComplete": True, "returnedClientCount": 2})
+        self.assertFalse(result["partial"])
+        self.assertNotIn("sensitive-", json.dumps(result))
+
+    def test_short_pages_still_follow_total_count(self):
+        result, requests = self.collect([
+            {"data": [client_row()], "totalCount": 2, "offset": 0, "count": 1},
+            {"data": [client_row(2)], "totalCount": 2, "offset": 1, "count": 1},
+        ])
+        self.assertEqual(requests, [{"offset": 0, "limit": 100}, {"offset": 1, "limit": 100}])
+        self.assertEqual(result["connectedClientCount"], 2)
+        self.assertTrue(result["clientInventory"]["collectionComplete"])
+
+    def test_later_page_failure_keeps_partial_rows_and_unknown_total(self):
+        error = HTTPError("https://example.com/private-credential", 403, "private-response", {}, None)
+        for include_clients in (False, True):
+            with self.subTest(include_clients=include_clients):
+                result, _ = self.collect([
+                    {"data": [client_row()], "totalCount": 2}, error,
+                ], include_clients=include_clients)
+                self.assertIsNone(result["connectedClientCount"])
+                self.assertTrue(result["partial"])
+                self.assertNotIn("private-", json.dumps(result))
+                if include_clients:
+                    self.assertEqual(len(result["clients"]), 1)
+                    self.assertFalse(result["clientInventory"]["collectionComplete"])
+                    self.assertFalse(result["clientInventory"]["associationsComplete"])
+                    self.assertEqual(result["clientInventory"]["error"], "HTTP 403")
+
+    def test_missing_unmatched_invalid_and_non_ap_relationships_are_explicit(self):
+        rows = [client_row(1, upstream=None), client_row(2, upstream=MISSING_ID),
+                client_row(3, upstream={"id": AP_ID, "token": "sensitive-token-sentinel"}),
+                client_row(4, upstream=SWITCH_ID)]
+        result, _ = self.collect([{"data": rows, "totalCount": len(rows)}])
+        self.assertEqual([row["association"]["status"] for row in result["clients"]],
+                         ["not-reported", "unresolved", "invalid-uplink", "unexpected-uplink-type"])
+        self.assertNotIn("uplinkDeviceId", result["clients"][2])
+        self.assertNotIn("kind", result["clients"][3]["association"])
+        self.assertTrue(result["clientInventory"]["collectionComplete"])
+        self.assertFalse(result["clientInventory"]["associationsComplete"])
+        self.assertTrue(result["partial"])
+        self.assertNotIn("sensitive-", json.dumps(result))
+
+    def test_vpn_teleport_and_unknown_type_do_not_guess_an_ap(self):
+        devices = {device["id"]: device for device in INVENTORY_DEVICES}
+        for kind in ("VPN", "TELEPORT", "NEW_TYPE", {"raw": "sensitive-value"}):
+            row = private_client_inventory(client_row(kind=kind), devices)
+            expected = "not-applicable" if isinstance(kind, str) and kind in {"VPN", "TELEPORT"} else "unsupported-client-type"
+            self.assertEqual(row["association"], {"status": expected})
+            self.assertNotIn("sensitive-", json.dumps(row))
+
+    def test_ap_name_or_radio_hint_is_not_used_to_guess_membership(self):
+        devices = {AP_ID: {"id": AP_ID, "name": "AP from name only", "state": "ONLINE", "features": ["switching"]}}
+        row = client_row()
+        row.update({"ssid": "AP from name only", "bssid": "sensitive-bssid", "signalStrengthDbm": -40})
+        projected = private_client_inventory(row, devices)
+        self.assertEqual(projected["association"]["status"], "unexpected-uplink-type")
+        self.assertNotIn("kind", projected["association"])
+        self.assertNotIn("sensitive-", json.dumps(projected))
+
+    def test_reported_offline_ap_state_is_preserved_without_changing_relation(self):
+        devices = [dict(INVENTORY_DEVICES[0], state="OFFLINE")]
+        result, _ = self.collect([{"data": [client_row()], "totalCount": 1}], devices=devices)
+        self.assertEqual(result["clients"][0]["association"]["deviceState"], "OFFLINE")
+        self.assertEqual(result["clients"][0]["association"]["status"], "resolved")
+
+    def test_empty_connected_inventory_is_complete_not_an_offline_roster(self):
+        result, _ = self.collect([{"data": [], "totalCount": 0}])
+        self.assertEqual(result["clients"], [])
+        self.assertEqual(result["connectedClientCount"], 0)
+        self.assertTrue(result["clientInventory"]["collectionComplete"])
+        self.assertFalse(result["partial"])
+
+    def test_repeated_page_or_changing_total_cannot_report_complete(self):
+        for second_page in (
+                {"data": [client_row()], "totalCount": 2},
+                {"data": [], "totalCount": 2},
+                {"data": [client_row(2)], "totalCount": 3},
+                {"data": [client_row(2)], "totalCount": 2, "offset": 0},
+                {"data": [client_row(2)], "totalCount": 2, "count": 2}):
+            with self.subTest(second_page=second_page):
+                result, _ = self.collect([{"data": [client_row()], "totalCount": 2}, second_page])
+                self.assertIsNone(result["connectedClientCount"])
+                self.assertEqual(len(result["clients"]), 1)
+                self.assertFalse(result["clientInventory"]["collectionComplete"])
+                self.assertTrue(result["partial"])
+
+    def test_schema_failures_do_not_export_raw_payloads(self):
+        for page in (None, {}, {"data": "sensitive-body", "totalCount": 1},
+                     {"data": [client_row()], "totalCount": True},
+                     {"data": [{"macAddress": "sensitive-mac"}], "totalCount": 1},
+                     {"data": [dict(client_row(), id={"secret": "sensitive-id"})], "totalCount": 1}):
+            with self.subTest(page=page):
+                result, _ = self.collect([page])
+                self.assertIsNone(result["connectedClientCount"])
+                self.assertFalse(result["clientInventory"]["collectionComplete"])
+                self.assertNotIn("sensitive-", json.dumps(result))
+
+    def test_pagination_limit_is_an_incomplete_inventory(self):
+        with patch("unifi_diagnostics.MAX_PAGINATION_ROWS", 2):
+            result, _ = self.collect([
+                {"data": [client_row()], "totalCount": 3},
+                {"data": [client_row(2)], "totalCount": 3},
+            ])
+        self.assertIsNone(result["connectedClientCount"])
+        self.assertEqual(result["clientInventory"]["returnedClientCount"], 2)
+        self.assertFalse(result["clientInventory"]["collectionComplete"])
+
+    def test_cli_opt_in_is_explicit_and_snapshot_only(self):
+        with patch("sys.argv", ["unifi_diagnostics.py", "snapshot", "--site-id", "site", "--include-clients"]), \
+                patch.dict("os.environ", {"UNIFI_API_BASE": "https://example.com/integration/v1", "UNIFI_API_KEY": "test"}), \
+                patch("unifi_diagnostics.UniFi") as client_type, patch("sys.stdout", new_callable=io.StringIO):
+            client_type.return_value.snapshot.return_value = {"partial": False}
+            self.assertEqual(main(), 0)
+            client_type.return_value.snapshot.assert_called_once_with("site", include_clients=True)
+        with patch("sys.argv", ["unifi_diagnostics.py", "sites", "--include-clients"]), \
+                patch("unifi_diagnostics.UniFi") as client_type, patch("sys.stderr", new_callable=io.StringIO), \
+                self.assertRaises(SystemExit) as raised:
+            main()
+        self.assertEqual(raised.exception.code, 2)
+        client_type.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()
+
 
