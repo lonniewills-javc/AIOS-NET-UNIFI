@@ -1,0 +1,601 @@
+"""Bounded read-only UniFi collection into the existing governed Firestore domain.
+
+No client identities, arbitrary API paths, network mutations, or raw payloads are
+persisted. Configuration and collection policy must already exist; this module
+does not create credentials, IAM bindings, a schedule, or an enabled policy.
+"""
+from __future__ import annotations
+
+import argparse
+from calendar import monthrange
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, build_opener
+import uuid
+
+from unifi_diagnostics import UniFi, NoRedirect
+
+DOMAIN = "domains/aiosNet/projects/AIOS-NET-UNIFI"
+VERSION = "0.1.0"
+SOURCE_SCHEMA = "UNIFI_NETWORK_INTEGRATION_V1_11.0.97"
+STATES = {"ONLINE", "OFFLINE", "PENDING_ADOPTION", "UPDATING", "GETTING_READY",
+          "ADOPTING", "DELETING", "CONNECTION_INTERRUPTED", "ISOLATED", "U5G_INCORRECT_TOPOLOGY"}
+FREQUENCIES = {0.9, 2.4, 5, 6, 60}
+MAX_DEVICES = 16
+MAX_RADIOS_PER_DEVICE = 4
+EXPIRY_BATCH_LIMIT = 128
+
+
+class CollectorError(Exception):
+    """Errors contain a bounded code only, never an upstream body or URL."""
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def timestamp(value):
+    if isinstance(value, datetime):
+        result = value
+    elif isinstance(value, str) and len(value) <= 64:
+        try:
+            result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            raise CollectorError("INVALID_TIMESTAMP") from None
+    else:
+        raise CollectorError("INVALID_TIMESTAMP")
+    if result.tzinfo is None:
+        raise CollectorError("INVALID_TIMESTAMP")
+    return result.astimezone(timezone.utc)
+
+
+def reference(value):
+    if not isinstance(value, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is None:
+        raise CollectorError("INVALID_REFERENCE")
+    return value
+
+
+def numeric(value, low=0, high=1e15):
+    return value if type(value) in (int, float) and math.isfinite(value) and low <= value <= high else None
+
+
+def text(value, maximum=128):
+    return value[:maximum] if isinstance(value, str) else None
+
+
+def add_months(value, months):
+    index = value.year * 12 + value.month - 1 + months
+    year, month = divmod(index, 12)
+    return value.replace(year=year, month=month + 1, day=min(value.day, monthrange(year, month + 1)[1]))
+
+
+def record_digest(value):
+    def encode(item):
+        if isinstance(item, datetime):
+            return timestamp(item).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        raise TypeError("Unsupported persistence value")
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=encode, allow_nan=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Config:
+    controller_id: str
+    site_id: str
+    source_site_id: str | None
+    collector_id: str
+    source_site_sha256: str | None = None
+
+    def __post_init__(self):
+        for value in (self.controller_id, self.site_id, self.collector_id):
+            reference(value)
+        if self.source_site_id is not None:
+            reference(self.source_site_id)
+        elif not isinstance(self.source_site_sha256, str) or re.fullmatch(r"[a-f0-9]{64}", self.source_site_sha256) is None:
+            raise CollectorError("SOURCE_SITE_CONFIGURATION_UNAVAILABLE")
+
+    @classmethod
+    def from_environment(cls):
+        try:
+            return cls(os.environ["UNIFI_CONTROLLER_ID"], os.environ["UNIFI_SITE_KEY"],
+                       os.getenv("UNIFI_SITE_ID"), os.environ["UNIFI_COLLECTOR_ID"], os.getenv("UNIFI_SITE_ID_SHA256"))
+        except KeyError:
+            raise CollectorError("COLLECTOR_CONFIGURATION_UNAVAILABLE") from None
+
+
+@dataclass(frozen=True)
+class Policy:
+    interval_seconds: int
+    raw_retention_days: int
+    hourly_retention_months: int
+    daily_retention_months: int
+    run_retention_days: int
+
+    @classmethod
+    def from_record(cls, value):
+        if not isinstance(value, dict) or value.get("enabled") is not True:
+            raise CollectorError("COLLECTION_DISABLED")
+        fields = (("intervalSeconds", 300, 3600), ("rawRetentionDays", 1, 365),
+                  ("hourlyRetentionMonths", 1, 36), ("dailyRetentionMonths", 1, 60),
+                  ("runRetentionDays", 1, 90))
+        result = []
+        for key, minimum, maximum in fields:
+            item = value.get(key)
+            if type(item) is not int or not minimum <= item <= maximum:
+                raise CollectorError("INVALID_COLLECTION_POLICY")
+            result.append(item)
+        if result[0] % 60 or 3600 % result[0]:
+            raise CollectorError("INVALID_COLLECTION_POLICY")
+        return cls(*result)
+
+
+class BoundedUniFi(UniFi):
+    """Use the existing TLS/GET-only adapter with a deadline and request budget."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.deadline = time.monotonic() + 180
+        self.requests_left = 64
+
+    def get(self, path, **params):
+        for attempt in range(2):
+            if self.requests_left <= 0 or time.monotonic() >= self.deadline:
+                raise TimeoutError("Collection request budget exhausted")
+            self.requests_left -= 1
+            try:
+                return super().get(path, **params)
+            except HTTPError as error:
+                if attempt or error.code not in (429, 502, 503, 504):
+                    raise
+            except (URLError, TimeoutError):
+                if attempt:
+                    raise
+            time.sleep(1)
+        raise CollectorError("CONTROLLER_UNAVAILABLE")
+
+    def pages(self, path):
+        for index, row in enumerate(super().pages(path)):
+            if path.endswith("/devices") and index >= MAX_DEVICES:
+                raise CollectorError("DEVICE_LIMIT_EXCEEDED")
+            yield row
+
+
+class ConfiguredUniFi:
+    """Defer all network access until policy and the durable lease are checked."""
+    def __init__(self):
+        self.client = None
+        self.base = os.getenv("UNIFI_API_BASE")
+        self.console_sha256 = os.getenv("UNIFI_CONSOLE_ID_SHA256")
+        self.key = os.environ.get("UNIFI_API_KEY", "").strip()
+        if not self.key or (not self.base and (not self.console_sha256 or re.fullmatch(r"[a-f0-9]{64}", self.console_sha256) is None)):
+            raise CollectorError("PROTECTED_CONTROLLER_CONFIGURATION_UNAVAILABLE")
+
+    def _client(self):
+        if self.client is not None:
+            return self.client
+        base = self.base
+        if base is None:
+            request = Request("https://api.ui.com/v1/hosts", method="GET", headers={"X-API-Key": self.key, "Accept": "application/json"})
+            with build_opener(NoRedirect()).open(request, timeout=20) as response:
+                raw = response.read(4_000_001)
+                if len(raw) > 4_000_000:
+                    raise CollectorError("CONTROLLER_DISCOVERY_SIZE_LIMIT")
+            payload = json.loads(raw)
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(rows, list) or len(rows) > 1000:
+                raise CollectorError("CONTROLLER_DISCOVERY_SCHEMA_MISMATCH")
+            matches = [row["id"] for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)
+                       and len(row["id"]) <= 512 and hashlib.sha256(row["id"].encode()).hexdigest() == self.console_sha256]
+            if len(matches) != 1:
+                raise CollectorError("CONFIGURED_CONTROLLER_NOT_FOUND")
+            base = "https://api.ui.com/v1/connector/consoles/" + quote(matches[0], safe="") + "/proxy/network/integration/v1"
+        self.client = BoundedUniFi(base, self.key, os.getenv("UNIFI_CA_FILE"), os.getenv("UNIFI_PRIVATE_CA_COMPAT") == "1")
+        return self.client
+
+    def get(self, path, **params):
+        return self._client().get(path, **params)
+
+    def pages(self, path):
+        return self._client().pages(path)
+
+    def snapshot(self, site_id, **kwargs):
+        return self._client().snapshot(site_id, **kwargs)
+
+
+def _radio_map(rows):
+    if rows is None:
+        return {}, []
+    if not isinstance(rows, list) or len(rows) > MAX_RADIOS_PER_DEVICE:
+        return {}, ["RADIO_SCHEMA_UNAVAILABLE"]
+    result, ambiguous, flags = {}, set(), []
+    for row in rows:
+        frequency = row.get("frequencyGHz") if isinstance(row, dict) else None
+        if type(frequency) not in (int, float) or frequency not in FREQUENCIES:
+            flags.append("RADIO_FREQUENCY_UNAVAILABLE")
+        elif frequency in result or frequency in ambiguous:
+            result.pop(frequency, None)
+            ambiguous.add(frequency)
+            flags.append("RADIO_IDENTITY_AMBIGUOUS")
+        else:
+            result[frequency] = row
+    return result, sorted(set(flags))
+
+
+def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now):
+    """Build typed inventory, immutable observations, and a privacy-safe report."""
+    if not isinstance(snapshot, dict) or snapshot.get("siteId") != config.source_site_id:
+        raise CollectorError("SOURCE_SITE_MISMATCH")
+    observed = timestamp(snapshot.get("observedAt"))
+    if abs((now - observed).total_seconds()) > 240:
+        raise CollectorError("SOURCE_TIME_OUT_OF_RANGE")
+    devices = snapshot.get("devices")
+    if not isinstance(devices, list) or len(devices) > MAX_DEVICES:
+        raise CollectorError("INVALID_DEVICE_INVENTORY")
+    if len({reference(row.get("id")) for row in devices if isinstance(row, dict)}) != len(devices):
+        raise CollectorError("INVALID_DEVICE_INVENTORY")
+    site_path = f"{DOMAIN}/sites/{config.site_id}"
+    base = {"projectId": "AIOS-NET-UNIFI", "domain": "aiosNet", "controllerId": config.controller_id,
+            "siteId": config.site_id, "sourceSystem": "UNIFI_NETWORK", "sourceVersion": source_version,
+            "sourceSchema": SOURCE_SCHEMA, "schemaVersion": 1, "collectorVersion": VERSION,
+            "collectorSourceCommit": os.getenv("COLLECTOR_SOURCE_COMMIT"),
+            "collectorId": config.collector_id, "runId": run_id, "observedAt": observed,
+            "sourceObservedAt": None, "ingestedAt": now, "createdAt": now, "updatedAt": now}
+    immutable, inventory = [], []
+    unavailable = 0
+    for row in devices:
+        device_id = reference(row["id"])
+        features = row.get("features") if isinstance(row.get("features"), list) else []
+        kind = "access-point" if "accessPoint" in features else "switch" if "switching" in features else "gateway" if "gateway" in features else "other"
+        state = row.get("state") if isinstance(row.get("state"), str) and row["state"] in STATES else "UNKNOWN"
+        stats = row.get("statistics") if isinstance(row.get("statistics"), dict) else {}
+        details = row.get("interfaces") if isinstance(row.get("interfaces"), dict) else {}
+        flags = []
+        if "statisticsError" in row or not stats:
+            flags.append("STATISTICS_UNAVAILABLE")
+            unavailable += 1
+        if "detailsError" in row or not details:
+            flags.append("DETAILS_UNAVAILABLE")
+        if state == "UNKNOWN":
+            flags.append("STATE_UNAVAILABLE")
+        uplink = stats.get("uplink") if isinstance(stats.get("uplink"), dict) else {}
+        observation_id = f"{device_id}_{run_id}"
+        observation = {**base, "observationId": observation_id, "deviceId": device_id,
+                       "apId": device_id if kind == "access-point" else None, "status": state,
+                       "uptimeSeconds": numeric(stats.get("uptimeSec")),
+                       "cpuUtilizationPct": numeric(stats.get("cpuUtilizationPct"), 0, 100),
+                       "memoryUtilizationPct": numeric(stats.get("memoryUtilizationPct"), 0, 100),
+                       "txThroughputBps": numeric(uplink.get("txRateBps")),
+                       "rxThroughputBps": numeric(uplink.get("rxRateBps")),
+                       "uplinkSpeedMbps": None, "uplinkStatus": None,
+                       "qualityFlags": flags + ["UPLINK_INTERFACE_NOT_IDENTIFIED"],
+                       "sampleIntervalSeconds": policy.interval_seconds,
+                       "expiresAt": observed + timedelta(days=policy.raw_retention_days)}
+        try:
+            heartbeat = timestamp(stats.get("lastHeartbeatAt"))
+            if heartbeat <= now + timedelta(seconds=5):
+                observation["sourceObservedAt"] = heartbeat
+        except CollectorError:
+            pass
+        immutable.append((f"{site_path}/observations/{observation_id}", observation))
+        device = {**base, "deviceId": device_id, "sourceDeviceId": device_id,
+                  "name": text(row.get("name")), "model": text(row.get("model")),
+                  "firmwareVersion": text(row.get("firmwareVersion")), "deviceType": kind,
+                  "status": state, "adopted": True, "lastSeenAt": observed,
+                  "capabilities": [x for x in ("accessPoint", "switching", "gateway") if x in features]}
+        inventory.append((f"{site_path}/devices/{device_id}", device))
+        if kind != "access-point":
+            continue
+        radio_details, detail_flags = _radio_map(details.get("radios"))
+        stats_interfaces = stats.get("interfaces") if isinstance(stats.get("interfaces"), dict) else {}
+        radio_stats, stats_flags = _radio_map(stats_interfaces.get("radios"))
+        radio_ids = []
+        # Ambiguous same-band identities never get joined by list order.
+        if "RADIO_IDENTITY_AMBIGUOUS" in detail_flags + stats_flags:
+            observation["qualityFlags"].append("RADIO_IDENTITY_AMBIGUOUS")
+            radio_details, radio_stats = {}, {}
+        for frequency in sorted(set(radio_details) | set(radio_stats)):
+            detail, metrics = radio_details.get(frequency, {}), radio_stats.get(frequency, {})
+            radio_id = f"{device_id}-band-{str(frequency).replace('.', '_')}"
+            radio_ids.append(radio_id)
+            radio = {**base, "radioId": radio_id, "apId": device_id, "deviceId": device_id,
+                     "band": frequency, "channel": numeric(detail.get("channel"), 1, 250),
+                     "channelWidthMhz": numeric(detail.get("channelWidthMHz"), 1, 320),
+                     "lastConfigObservedAt": observed}
+            inventory.append((f"{site_path}/accessPoints/{device_id}/radios/{radio_id}", radio))
+            radio_observation_id = f"{radio_id}_{run_id}"
+            radio_observation = {**radio, "observationId": radio_observation_id,
+                                 "retryRatePct": numeric(metrics.get("txRetriesPct"), 0, 100),
+                                 "channelUtilizationPct": None, "interferenceUtilizationPct": None,
+                                 "noiseFloorDbm": None, "clientCount": None,
+                                 "metricSemantics": {"retryRatePct": "controller txRetriesPct", "interferenceUtilizationPct": "not available from this adapter"},
+                                 "qualityFlags": detail_flags + stats_flags + ["UTILIZATION_NOT_AVAILABLE", "INTERFERENCE_NOT_AVAILABLE", "NOISE_NOT_AVAILABLE", "CLIENT_COUNT_NOT_COLLECTED"] + ([] if numeric(metrics.get("txRetriesPct"), 0, 100) is not None else ["RETRY_RATE_NOT_REPORTED"]),
+                                 "sampleIntervalSeconds": policy.interval_seconds,
+                                 "expiresAt": observed + timedelta(days=policy.raw_retention_days)}
+            immutable.append((f"{site_path}/radioObservations/{radio_observation_id}", radio_observation))
+        inventory.append((f"{site_path}/accessPoints/{device_id}", {**device, "apId": device_id, "radioIds": radio_ids}))
+    partial = snapshot.get("partial") is not False or unavailable > 0
+    counts = {"deviceCount": len(devices), "radioObservationCount": sum("radioId" in data for _, data in immutable),
+              "connectedClientCount": numeric(snapshot.get("connectedClientCount"), 0, 10000),
+              "statisticsUnavailableCount": unavailable}
+    report = {**base, "reportId": f"{config.collector_id}-latest", "partial": partial, **counts,
+              "coverage": "controller-reported adopted infrastructure and aggregate connected-client count",
+              "intrusionMonitoring": "not provided by this collector"}
+    inventory.extend([(f"{site_path}", {**base, "siteId": config.site_id, "sourceSiteId": config.source_site_id,
+                                        "status": "partial" if partial else "observed", "lastInventorySyncAt": observed}),
+                      (f"{DOMAIN}/reports/{config.collector_id}-latest", report)])
+    return {"immutable": immutable, "inventory": inventory, "partial": partial, "counts": counts}
+
+
+DEVICE_METRICS = ("cpuUtilizationPct", "memoryUtilizationPct", "txThroughputBps", "rxThroughputBps")
+RADIO_METRICS = ("retryRatePct",)
+
+
+def aggregate_updates(bundle, policy):
+    """One contribution per immutable observation; counted only on atomic commit."""
+    updates = []
+    for _, observation in bundle["immutable"]:
+        radio = "radioId" in observation
+        identity = observation["radioId"] if radio else observation["deviceId"]
+        prefix = "radio" if radio else "device"
+        for period, collection, months in (("hour", "hourlyAggregates", policy.hourly_retention_months),
+                                           ("day", "dailyAggregates", policy.daily_retention_months)):
+            observed = observation["observedAt"]
+            start = observed.replace(minute=0, second=0, microsecond=0, **({"hour": 0} if period == "day" else {}))
+            span = 86400 if period == "day" else 3600
+            record = {key: observation[key] for key in ("projectId", "domain", "siteId", "controllerId", "sourceSystem", "schemaVersion", "collectorVersion", "deviceId")}
+            record.update({"aggregateId": f"{prefix}_{identity}_{start.strftime('%Y%m%dT%H')}", "bucketStart": start,
+                           "bucketEnd": start + timedelta(seconds=span), "period": period,
+                           "expectedSampleCountWhenClosed": span // policy.interval_seconds,
+                           "expiresAt": add_months(start, months), "updatedAt": observation["ingestedAt"],
+                           "values": {key: observation.get(key) for key in (RADIO_METRICS if radio else DEVICE_METRICS)},
+                           "observedState": observation.get("status"), "radioId": observation.get("radioId")})
+            path = f"{DOMAIN}/sites/{observation['siteId']}/{collection}/{record['aggregateId']}"
+            updates.append((path, record))
+    return updates
+
+
+def merge_aggregate(existing, contribution):
+    result = {key: value for key, value in contribution.items() if key not in ("values", "observedState")}
+    result["sampleCount"] = (existing or {}).get("sampleCount", 0) + 1
+    result["metrics"] = {}
+    for key, value in contribution["values"].items():
+        previous = (existing or {}).get("metrics", {}).get(key)
+        if value is None:
+            result["metrics"][key] = previous or {"count": 0, "minimum": None, "maximum": None, "sum": 0, "average": None}
+            continue
+        count = (previous or {}).get("count", 0) + 1
+        total = (previous or {}).get("sum", 0) + value
+        result["metrics"][key] = {"count": count, "minimum": min(previous["minimum"], value) if previous and previous["count"] else value,
+                                  "maximum": max(previous["maximum"], value) if previous and previous["count"] else value,
+                                  "sum": total, "average": total / count}
+    states = dict((existing or {}).get("stateSampleCounts", {}))
+    if contribution["observedState"]:
+        state = contribution["observedState"]
+        states[state] = states.get(state, 0) + 1
+    result["stateSampleCounts"] = states
+    result["availabilitySemantics"] = "sampled controller state; not a measured uptime SLA"
+    return result
+
+
+class FirestoreStore:
+    """Durable lease, idempotency, and aggregate updates in Firestore transactions."""
+    def __init__(self, client, config, transactional, clock=utcnow):
+        self.client, self.config, self.transactional = client, config, transactional
+        self.clock = clock
+        self.health_path = f"{DOMAIN}/collectorHealth/{config.collector_id}"
+
+    def policy(self):
+        return Policy.from_record(self.client.document(f"{DOMAIN}/collectionPolicies/{self.config.collector_id}").get().to_dict())
+
+    def _transaction(self, operation):
+        return self.transactional(operation)(self.client.transaction(max_attempts=3))
+
+    def initialize_policy(self, value):
+        """Explicit release initialization; never overwrite an existing policy."""
+        Policy.from_record(value)
+        allowed = {"enabled", "intervalSeconds", "rawRetentionDays", "hourlyRetentionMonths", "dailyRetentionMonths", "runRetentionDays"}
+        if set(value) != allowed:
+            raise CollectorError("INVALID_INITIAL_COLLECTION_POLICY")
+        reference = self.client.document(f"{DOMAIN}/collectionPolicies/{self.config.collector_id}")
+        def operation(tx):
+            if reference.get(transaction=tx).to_dict() is not None:
+                return False
+            tx.create(reference, {**value, "policyId": self.config.collector_id, "schemaVersion": 1,
+                                  "sourcePolicy": "ADR-AIOS-NET-UNIFI-20260714-0004", "createdAt": self.clock()})
+            return True
+        created = self._transaction(operation)
+        self.policy()  # Independent readback, including an existing disabled policy.
+        return created
+
+    def acquire(self, run_id, attempt_id, now, policy):
+        run_ref = self.client.document(f"{DOMAIN}/collectionRuns/{run_id}")
+        health_ref = self.client.document(self.health_path)
+        def operation(tx):
+            current_time = max(now, self.clock())
+            run = run_ref.get(transaction=tx).to_dict() or {}
+            health = health_ref.get(transaction=tx).to_dict() or {}
+            if run.get("status") in ("succeeded", "partial", "failed"):
+                return {"state": "replayed", "run": run}
+            if health.get("leaseExpiresAt") and timestamp(health["leaseExpiresAt"]) > current_time:
+                return {"state": "busy"}
+            lease = current_time + timedelta(seconds=240)
+            tx.set(run_ref, {"runId": run_id, "collectorId": self.config.collector_id, "attemptId": attempt_id,
+                             "startedAt": current_time, "status": "running", "leaseExpiresAt": lease,
+                             "requestedEndpointGroups": ["inventory", "device-statistics", "radio-statistics", "aggregate-client-count"],
+                             "expiresAt": current_time + timedelta(days=policy.run_retention_days)})
+            tx.set(health_ref, {"collectorId": self.config.collector_id, "status": "collecting", "version": VERSION,
+                                "sourceCommit": os.getenv("COLLECTOR_SOURCE_COMMIT"), "intervalSeconds": policy.interval_seconds,
+                                "lastHeartbeatAt": current_time, "attemptId": attempt_id, "runId": run_id, "leaseExpiresAt": lease}, merge=True)
+            return {"state": "acquired"}
+        return self._transaction(operation)
+
+    def finish(self, run_id, attempt_id, now, policy, bundle=None, failure=None):
+        run_ref = self.client.document(f"{DOMAIN}/collectionRuns/{run_id}")
+        health_ref = self.client.document(self.health_path)
+        contributions = aggregate_updates(bundle, policy) if bundle else []
+        def operation(tx):
+            current_time = max(now, self.clock())
+            run = run_ref.get(transaction=tx).to_dict() or {}
+            health = health_ref.get(transaction=tx).to_dict() or {}
+            if run.get("status") in ("succeeded", "partial", "failed"):
+                return {"state": "replayed", "run": run}
+            if run.get("attemptId") != attempt_id or health.get("attemptId") != attempt_id or timestamp(health.get("leaseExpiresAt")) <= current_time:
+                raise CollectorError("COLLECTION_LEASE_LOST")
+            inventory_previous = {path: self.client.document(path).get(transaction=tx).to_dict() for path, _ in (bundle or {}).get("inventory", [])}
+            aggregate_previous = {path: self.client.document(path).get(transaction=tx).to_dict() for path, _ in contributions}
+            count = 0
+            if bundle:
+                for path, data in bundle["immutable"]:
+                    tx.create(self.client.document(path), data)
+                    count += 1
+                for path, data in bundle["inventory"]:
+                    previous = inventory_previous[path]
+                    if not previous or timestamp(previous.get("observedAt")) <= data["observedAt"]:
+                        tx.set(self.client.document(path), data)
+                        count += 1
+                for path, contribution in contributions:
+                    tx.set(self.client.document(path), merge_aggregate(aggregate_previous[path], contribution))
+                    count += 1
+            status = "failed" if failure else "partial" if bundle["partial"] else "succeeded"
+            completion = {"status": status, "completedAt": current_time, "documentsWritten": count,
+                          "errors": [failure] if failure else [], "counts": bundle["counts"] if bundle else {},
+                          "observationProofs": [{"path": path, "sha256": record_digest(data)} for path, data in (bundle or {}).get("immutable", [])]}
+            tx.set(run_ref, {**completion, "leaseExpiresAt": current_time}, merge=True)
+            tx.set(health_ref, {"status": status, "lastHeartbeatAt": current_time, "leaseExpiresAt": current_time,
+                                "lastSuccessfulRunAt": current_time if not failure else health.get("lastSuccessfulRunAt"),
+                                "lastSuccessfulRunId": run_id if not failure else health.get("lastSuccessfulRunId"),
+                                "consecutiveFailures": health.get("consecutiveFailures", 0) + 1 if failure else 0,
+                                "lastErrorCode": failure}, merge=True)
+            return {"state": status, "run": {**run, **completion}}
+        return self._transaction(operation)
+
+    def verify_completion(self, run_id):
+        """Read the canonical run and each immutable observation after commit."""
+        run = self.client.document(f"{DOMAIN}/collectionRuns/{run_id}").get().to_dict()
+        if not run or run.get("status") not in ("succeeded", "partial", "failed"):
+            raise CollectorError("PERSISTENCE_NOT_VERIFIED")
+        proofs = run.get("observationProofs")
+        if not isinstance(proofs, list) or len(proofs) > MAX_DEVICES * (MAX_RADIOS_PER_DEVICE + 1):
+            raise CollectorError("PERSISTENCE_NOT_VERIFIED")
+        site = f"{DOMAIN}/sites/{self.config.site_id}"
+        for proof in proofs:
+            if (not isinstance(proof, dict) or not isinstance(proof.get("path"), str) or
+                    proof["path"].rsplit("/", 1)[0] not in (f"{site}/observations", f"{site}/radioObservations")):
+                raise CollectorError("PERSISTENCE_NOT_VERIFIED")
+            value = self.client.document(proof["path"]).get().to_dict()
+            if value is None or record_digest(value) != proof.get("sha256"):
+                raise CollectorError("PERSISTENCE_NOT_VERIFIED")
+        return {"verified": True, "observationsVerified": len(proofs), "status": run["status"]}
+
+    def cleanup_expired(self, now):
+        """Bounded lifecycle cleanup in this governed site and run collection only."""
+        site = f"{DOMAIN}/sites/{self.config.site_id}"
+        paths = [f"{site}/{name}" for name in ("observations", "radioObservations", "hourlyAggregates", "dailyAggregates")]
+        paths.append(f"{DOMAIN}/collectionRuns")
+        removed = 0
+        for collection_path in paths:
+            batch = self.client.batch()
+            count = 0
+            for document in self.client.collection(collection_path).where("expiresAt", "<=", now).limit(EXPIRY_BATCH_LIMIT).stream():
+                data = document.to_dict() or {}
+                if (document.reference.path.rsplit("/", 1)[0] != collection_path or
+                        timestamp(data.get("expiresAt")) > now or
+                        (data.get("status") == "running" and timestamp(data.get("leaseExpiresAt", data["expiresAt"])) > now)):
+                    continue
+                batch.delete(document.reference)
+                count += 1
+            if count:
+                batch.commit()
+                removed += count
+        return removed
+
+
+def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
+    policy = store.policy()
+    now = clock()
+    scheduled = timestamp(scheduled_at) if scheduled_at else now
+    if abs((now - scheduled).total_seconds()) > policy.interval_seconds * 2:
+        raise CollectorError("SCHEDULE_TIME_OUT_OF_RANGE")
+    slot = int(scheduled.timestamp()) // policy.interval_seconds
+    identity = f"{config.collector_id}:{config.controller_id}:{config.site_id}:{slot}"
+    run_id = "UNIFI-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+    attempt_id = str(uuid.uuid4())
+    lease = store.acquire(run_id, attempt_id, now, policy)
+    if lease["state"] != "acquired":
+        result = {"runId": run_id, "status": lease["state"], "outcome": lease.get("run", {}).get("status"),
+                  "counts": lease.get("run", {}).get("counts", {})}
+        if lease["state"] == "replayed":
+            result["persistence"] = store.verify_completion(run_id)
+        return result
+    try:
+        if config.source_site_id is None:
+            matches = [row["id"] for row in client.pages("/sites") if isinstance(row, dict) and isinstance(row.get("id"), str)
+                       and hashlib.sha256(row["id"].encode()).hexdigest() == config.source_site_sha256]
+            if len(matches) != 1:
+                raise CollectorError("CONFIGURED_SOURCE_SITE_NOT_FOUND")
+            config = replace(config, source_site_id=reference(matches[0]))
+        source_version = None
+        try:
+            info = client.get("/info")
+            source_version = text(info.get("applicationVersion"), 64) if isinstance(info, dict) else None
+        except (HTTPError, URLError, TimeoutError, ValueError):
+            pass
+        snapshot = client.snapshot(config.source_site_id, include_clients=False, inventory_only=False)
+        bundle = normalize_snapshot(snapshot, config, policy, run_id=run_id, source_version=source_version, now=clock())
+    except (HTTPError, URLError, TimeoutError, ValueError, CollectorError):
+        result = store.finish(run_id, attempt_id, clock(), policy, failure="CONTROLLER_COLLECTION_FAILED")
+    else:
+        # A lost Firestore acknowledgement is not followed by another collection.
+        # The next invocation resolves this same run from durable state first.
+        result = store.finish(run_id, attempt_id, clock(), policy, bundle=bundle)
+    summary = {"runId": run_id, "status": result["state"], "counts": result.get("run", {}).get("counts", {}),
+               "persistence": store.verify_completion(run_id)}
+    try:
+        summary["expiredDocumentsRemoved"] = store.cleanup_expired(clock())
+    except Exception:
+        # Failure to remove an old record does not undo a confirmed new sample.
+        summary["retentionCleanup"] = "unavailable"
+    return summary
+
+
+def run_configured(scheduled_at=None):
+    config = Config.from_environment()
+    if os.environ.get("GOOGLE_CLOUD_PROJECT", "aios-320e3") != "aios-320e3":
+        raise CollectorError("UNEXPECTED_CLOUD_PROJECT")
+    client = ConfiguredUniFi()
+    from google.cloud import firestore
+    from google.api_core.exceptions import PermissionDenied, Unauthenticated
+    database = firestore.Client(project="aios-320e3", database="(default)")
+    store = FirestoreStore(database, config, firestore.transactional)
+    try:
+        if os.getenv("UNIFI_INITIALIZE_POLICY") == "accepted-20260714":
+            store.initialize_policy(json.loads(Path(__file__).with_name("collection-policy.json").read_text()))
+        return collect_once(config, store, client, scheduled_at=scheduled_at)
+    except (PermissionDenied, Unauthenticated):
+        raise CollectorError("FIRESTORE_ACCESS_DENIED") from None
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scheduled-at", help="Original UTC schedule time; retries reuse the same time")
+    args = parser.parse_args()
+    try:
+        result = run_configured(args.scheduled_at)
+        print(json.dumps(result))
+        return 1 if result["status"] == "failed" or result["status"] == "replayed" and result.get("outcome") == "failed" else 0
+    except CollectorError as error:
+        print(json.dumps({"status": "unavailable", "errorCode": str(error)}))
+    except Exception:
+        print(json.dumps({"status": "unknown", "errorCode": "COLLECTION_RESULT_NOT_CONFIRMED"}))
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
