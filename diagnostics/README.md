@@ -97,3 +97,8 @@ Tests use synthetic identifiers and documented response fields. They cover aggre
 - Add scheduled Firestore collection under existing governed domain, retention, retry/backoff and historical analysis.
 - Connect only verified private inventory to the authenticated operator view. The private named-client dashboard feed is not implemented by this source package, and no live UI claim is made. No network mutation endpoints.
 
+
+## Recurring collector source
+
+The new [recurring collector](../docs/operations/RECURRING-COLLECTOR.md) adds an IAM-private collection endpoint, transactional Firestore observations, hourly/daily summaries, independent persistence readback, and configurable retention. It reuses this client with its aggregate-only default. Normal deployment does not enable a missing collection policy; the reviewed initial release has an explicit create-only policy initialization mode. Existing named-client troubleshooting remains opt-in and is never persisted by this collector. A source merge alone does not establish live collection or a dashboard feed.
+

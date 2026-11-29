@@ -1,0 +1,59 @@
+import json
+import subprocess
+from types import SimpleNamespace
+import unittest
+
+from service import collection_request
+from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS
+
+RUN_ID = "UNIFI-" + "a" * 32
+GOOD = {"runId": RUN_ID, "status": "succeeded", "counts": {"deviceCount": 7, "radioObservationCount": 12},
+        "persistence": {"verified": True, "observationsVerified": 19, "status": "succeeded"}}
+
+
+class RunnerTests(unittest.TestCase):
+    def test_hard_timeout_returns_unknown_without_claiming_rollback_or_cancellation(self):
+        calls = []
+        def execute(command, **kwargs):
+            calls.append((command, kwargs))
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        result = run_bounded("2026-11-29T20:00:00Z", execute)
+        self.assertEqual(result, {"status": "unknown", "errorCode": "COLLECTION_DEADLINE_EXCEEDED"})
+        self.assertEqual(calls[0][1]["timeout"], 210)
+        self.assertLess(MAX_RUNTIME_SECONDS, 240)
+        self.assertEqual(calls[0][1]["stderr"], subprocess.DEVNULL)
+
+    def test_success_requires_verified_persistence_and_confirmed_zero_exit(self):
+        for value, code in (({**GOOD, "persistence": None}, 0), (GOOD, 1)):
+            result = run_bounded(run_process=lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(value), returncode=code))
+            self.assertEqual(result["status"], "unknown")
+        result = run_bounded(run_process=lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps({**GOOD, "secret": "removed"}), returncode=0))
+        self.assertEqual(result, GOOD)
+
+    def test_invalid_schedule_never_starts_a_worker(self):
+        def execute(*args, **kwargs):
+            self.fail("Invalid request launched a worker")
+        for value in ("--help", "2026-11-29T20:00:00", {}, "x" * 65):
+            with self.assertRaises((ValueError, TypeError)):
+                run_bounded(value, execute)
+
+    def test_private_collection_route_accepts_only_the_original_schedule_time(self):
+        calls = []
+        def runner(value):
+            calls.append(value)
+            return GOOD
+        self.assertEqual(collection_request({"command": "arbitrary"}, runner=runner)[0], 400)
+        self.assertEqual(collection_request({"scheduledAt": "other"}, "2026-11-29T20:00:00Z", runner)[0], 400)
+        self.assertEqual(calls, [])
+        self.assertEqual(collection_request({}, "2026-11-29T20:00:00Z", runner), (200, GOOD))
+        self.assertEqual(calls, ["2026-11-29T20:00:00Z"])
+
+    def test_replayed_failure_remains_a_failed_endpoint_outcome(self):
+        failure = {"runId": RUN_ID, "status": "replayed", "outcome": "failed", "persistence": {"verified": True, "observationsVerified": 0, "status": "failed"}}
+        self.assertEqual(collection_request({}, runner=lambda _: failure), (503, failure))
+        result = run_bounded(run_process=lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(failure), returncode=1))
+        self.assertEqual(result, failure)
+
+
+if __name__ == "__main__":
+    unittest.main()
