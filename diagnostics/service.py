@@ -1,9 +1,19 @@
 """Private Cloud Run service. Cloud Run IAM provides ingress authentication."""
 import json
 import os
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from cloud_probe import probe
-from telemetry_runner import run_bounded
+from telemetry_runner import run_bounded, _safe_result
+
+
+def collection_event(result):
+    """Bounded commit evidence for release acceptance and operational logs."""
+    event = {"event": "unifi_collection_completed", **_safe_result(result)}
+    source_commit = os.getenv("COLLECTOR_SOURCE_COMMIT", "")
+    if re.fullmatch(r"[a-f0-9]{40}", source_commit):
+        event["sourceCommit"] = source_commit
+    return event
 
 
 def collection_request(body, schedule_header=None, runner=run_bounded):
@@ -56,6 +66,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             return self.respond(400, {"errorCode": "INVALID_COLLECTION_REQUEST"})
         status, result = collection_request(body, self.headers.get("X-CloudScheduler-ScheduleTime"))
+        if "status" in result:
+            print(json.dumps(collection_event(result), allow_nan=False), flush=True)
         self.respond(status, result)
 
 

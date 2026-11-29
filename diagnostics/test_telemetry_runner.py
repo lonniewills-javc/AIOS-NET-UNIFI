@@ -2,8 +2,9 @@ import json
 import subprocess
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from service import collection_request
+from service import collection_event, collection_request
 from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS
 
 RUN_ID = "UNIFI-" + "a" * 32
@@ -53,6 +54,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(collection_request({}, runner=lambda _: failure), (503, failure))
         result = run_bounded(run_process=lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(failure), returncode=1))
         self.assertEqual(result, failure)
+
+    def test_operational_event_is_bounded_proof_without_raw_payloads(self):
+        with patch.dict("os.environ", {"COLLECTOR_SOURCE_COMMIT": "a" * 40}):
+            event = collection_event({**GOOD, "apiKey": "must-not-escape", "raw": {"clients": ["private"]}})
+        self.assertEqual(event, {"event": "unifi_collection_completed", "sourceCommit": "a" * 40, **GOOD})
+
+    def test_operational_event_rejects_unverified_success(self):
+        with self.assertRaises(ValueError):
+            collection_event({"status": "succeeded", "runId": RUN_ID})
 
 
 if __name__ == "__main__":
