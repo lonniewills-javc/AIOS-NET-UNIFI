@@ -9,6 +9,17 @@ import sys
 
 MAX_RUNTIME_SECONDS = 210  # Less than the collector's 240-second fenced lease.
 STATUSES = {"succeeded", "partial", "failed", "unknown", "unavailable", "busy", "replayed"}
+FAILURE_STAGES = {"configuration", "firestore_client", "policy_initialize", "policy_read", "lease_acquire",
+                  "controller_discovery", "site_discovery", "controller_info", "controller_snapshot",
+                  "normalization", "completion_transaction", "persistence_readback", "worker"}
+EXCEPTION_CLASSES = {"ValueError", "TypeError", "KeyError", "AttributeError", "RuntimeError", "TimeoutError", "OSError",
+                     "ImportError", "ModuleNotFoundError", "FileNotFoundError", "PermissionError", "JSONDecodeError",
+                     "HTTPError", "URLError", "SSLError", "PermissionDenied", "Unauthenticated", "Forbidden", "Unauthorized",
+                     "NotFound", "InvalidArgument", "FailedPrecondition", "DeadlineExceeded", "ServiceUnavailable",
+                     "InternalServerError", "Aborted", "Conflict", "AlreadyExists", "ResourceExhausted", "TooManyRequests",
+                     "RetryError", "Cancelled", "Unknown", "GoogleAPICallError", "DefaultCredentialsError", "RefreshError",
+                     "TransportError", "OtherError"}
+ERROR_REASONS = {"IAM_PERMISSION_DENIED", "SERVICE_DISABLED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}
 
 
 def _safe_result(value):
@@ -23,6 +34,18 @@ def _safe_result(value):
         if not isinstance(value["errorCode"], str) or re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", value["errorCode"]) is None:
             raise ValueError("Invalid worker response")
         result["errorCode"] = value["errorCode"]
+    if {"failureStage", "exceptionClasses", "errorReasons"} & value.keys():
+        stage, classes, reasons = value.get("failureStage"), value.get("exceptionClasses"), value.get("errorReasons", [])
+        if (value["status"] != "unknown" or value.get("errorCode") != "COLLECTION_RESULT_NOT_CONFIRMED" or
+                not isinstance(stage, str) or stage not in FAILURE_STAGES or
+                not isinstance(classes, list) or not 1 <= len(classes) <= 4 or
+                any(not isinstance(item, str) or item not in EXCEPTION_CLASSES for item in classes) or
+                not isinstance(reasons, list) or len(reasons) > len(ERROR_REASONS) or
+                any(not isinstance(item, str) or item not in ERROR_REASONS for item in reasons) or len(set(reasons)) != len(reasons)):
+            raise ValueError("Invalid worker failure diagnostics")
+        result.update({"failureStage": stage, "exceptionClasses": list(classes)})
+        if reasons:
+            result["errorReasons"] = list(reasons)
     if value.get("outcome") in {"succeeded", "partial", "failed"}:
         result["outcome"] = value["outcome"]
     if isinstance(value.get("counts"), dict):

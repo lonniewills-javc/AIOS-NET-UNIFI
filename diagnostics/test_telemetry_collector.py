@@ -1,4 +1,5 @@
 import copy
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 import json
 import hashlib
@@ -9,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from telemetry_collector import (Config, ConfiguredUniFi, Policy, CollectorError, DOMAIN, FirestoreStore,
-                                 aggregate_updates, collect_once, merge_aggregate, normalize_snapshot)
+                                 aggregate_updates, collect_once, failure_details, failure_stage, main,
+                                 merge_aggregate, normalize_snapshot)
 
 NOW = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
 CONFIG = Config("controller-test", "site-test", "source-site-test", "collector-test")
@@ -389,6 +391,114 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(client.calls, [])
         self.assertEqual(result["persistence"]["observationsVerified"], 0)
+
+    def test_stage_preserves_original_exception_and_sdk_masked_cause_without_private_details(self):
+        denied_type = type("PermissionDenied", (Exception,), {"__module__": "google.api_core.exceptions"})
+        denied = denied_type("private message, resource, principal, and token")
+        denied.reason = "IAM_PERMISSION_DENIED"
+        denied.metadata = {"secret": "must-not-escape"}
+        masked = ValueError("private rollback message")
+        masked.__context__ = denied
+        with self.assertRaises(ValueError) as caught:
+            with failure_stage("policy_initialize"):
+                raise masked
+        self.assertIs(caught.exception, masked)
+        self.assertEqual(failure_details(caught.exception), {
+            "failureStage": "policy_initialize", "exceptionClasses": ["ValueError", "PermissionDenied"],
+            "errorReasons": ["IAM_PERMISSION_DENIED"]})
+        output = io.StringIO()
+        with patch("sys.argv", ["collector"]), patch("telemetry_collector.run_configured", side_effect=masked), redirect_stdout(output):
+            self.assertEqual(main(), 1)
+        self.assertEqual(json.loads(output.getvalue()), {"status": "unknown", "errorCode": "COLLECTION_RESULT_NOT_CONFIRMED",
+                                                       **failure_details(masked)})
+        self.assertNotIn("private", output.getvalue())
+        self.assertNotIn("must-not-escape", output.getvalue())
+
+    def test_failure_chain_is_bounded_cycle_safe_and_handles_sdk_retry_cause(self):
+        retry_type = type("RetryError", (Exception,), {"__module__": "google.api_core.exceptions"})
+        deadline_type = type("DeadlineExceeded", (Exception,), {"__module__": "google.api_core.exceptions"})
+        retry, deadline = retry_type("private"), deadline_type("private")
+        retry.cause = deadline
+        deadline.reason = "private-not-allowlisted"
+        deadline.__context__ = retry
+        self.assertEqual(failure_details(retry), {"failureStage": "worker", "exceptionClasses": ["RetryError", "DeadlineExceeded"]})
+        chain = [ValueError("private") for _ in range(8)]
+        for first, second in zip(chain, chain[1:]):
+            first.__cause__ = second
+        self.assertEqual(failure_details(chain[0])["exceptionClasses"], ["ValueError"] * 4)
+        private_type = type("PrivateResourceName", (Exception,), {})
+        self.assertEqual(failure_details(private_type("private")), {"failureStage": "worker", "exceptionClasses": ["OtherError"]})
+
+    def test_annotation_failure_and_nested_context_never_replace_the_original_error(self):
+        class ReadOnlyError(Exception):
+            def __setattr__(self, key, value):
+                if key == "_collector_failure_stage":
+                    raise TypeError("private annotation failure")
+                super().__setattr__(key, value)
+        original = ReadOnlyError("private")
+        with self.assertRaises(ReadOnlyError) as caught:
+            with failure_stage("configuration"):
+                raise original
+        self.assertIs(caught.exception, original)
+        with self.assertRaises(RuntimeError) as caught:
+            with failure_stage("site_discovery"):
+                with failure_stage("controller_discovery"):
+                    raise RuntimeError("private")
+        self.assertEqual(failure_details(caught.exception)["failureStage"], "controller_discovery")
+
+    def test_policy_and_lease_failures_have_distinct_stages_without_controller_access(self):
+        for operation, expected in (("policy", "policy_read"), ("initialize_policy", "policy_initialize"), ("acquire", "lease_acquire")):
+            database, store, client = setup()
+            with patch.object(Document, "get", side_effect=RuntimeError("private")):
+                with self.assertRaises(RuntimeError) as caught:
+                    if operation == "policy":
+                        collect_once(CONFIG, store, client, clock=lambda: NOW)
+                    elif operation == "initialize_policy":
+                        store.initialize_policy(POLICY_RECORD)
+                    else:
+                        store.acquire("run-test", "attempt-test", NOW, POLICY)
+            self.assertEqual(failure_details(caught.exception)["failureStage"], expected)
+            self.assertEqual(client.calls, [])
+
+    def test_unexpected_snapshot_failure_does_not_complete_or_recollect(self):
+        database, store, client = setup()
+        client.error = TypeError("private controller body")
+        with patch.object(store, "finish", wraps=store.finish) as finish:
+            with self.assertRaises(TypeError) as caught:
+                collect_once(CONFIG, store, client, clock=lambda: NOW)
+        self.assertEqual(failure_details(caught.exception), {"failureStage": "controller_snapshot", "exceptionClasses": ["TypeError"]})
+        self.assertEqual(client.calls.count("snapshot"), 1)
+        finish.assert_not_called()
+
+    def test_lost_completion_acknowledgement_stays_unknown_without_another_write_or_collection(self):
+        database, store, client = setup()
+        original_commit, completed = Transaction.commit, []
+        def commit(transaction):
+            original_commit(transaction)
+            if any(isinstance(data, dict) and data.get("status") == "succeeded" for _, _, data, _ in transaction.writes):
+                completed.append(True)
+                raise RuntimeError("private lost acknowledgement")
+        with patch.object(Transaction, "commit", commit):
+            with self.assertRaises(RuntimeError) as caught:
+                collect_once(CONFIG, store, client, clock=lambda: NOW)
+        self.assertEqual(failure_details(caught.exception)["failureStage"], "completion_transaction")
+        self.assertEqual(completed, [True])
+        self.assertEqual(client.calls.count("snapshot"), 1)
+        self.assertTrue(any("/collectionRuns/" in path and value.get("status") == "succeeded" for path, value in database.data.items()))
+
+    def test_lost_independent_readback_stays_unknown_without_repeating_completion(self):
+        database, store, client = setup()
+        original_get = Document.get
+        def get(document, transaction=None):
+            if transaction is None and "/collectionRuns/" in document.path and database.data.get(document.path, {}).get("status") == "succeeded":
+                raise RuntimeError("private readback error")
+            return original_get(document, transaction)
+        with patch.object(Document, "get", get), patch.object(store, "finish", wraps=store.finish) as finish:
+            with self.assertRaises(RuntimeError) as caught:
+                collect_once(CONFIG, store, client, clock=lambda: NOW)
+        self.assertEqual(failure_details(caught.exception)["failureStage"], "persistence_readback")
+        self.assertEqual(client.calls.count("snapshot"), 1)
+        self.assertEqual(finish.call_count, 1)
 
 
 if __name__ == "__main__":
