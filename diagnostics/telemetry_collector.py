@@ -244,6 +244,7 @@ def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now)
     base = {"projectId": "AIOS-NET-UNIFI", "domain": "aiosNet", "controllerId": config.controller_id,
             "siteId": config.site_id, "sourceSystem": "UNIFI_NETWORK", "sourceVersion": source_version,
             "sourceSchema": SOURCE_SCHEMA, "schemaVersion": 1, "collectorVersion": VERSION,
+            "collectorSourceCommit": os.getenv("COLLECTOR_SOURCE_COMMIT"),
             "collectorId": config.collector_id, "runId": run_id, "observedAt": observed,
             "sourceObservedAt": None, "ingestedAt": now, "createdAt": now, "updatedAt": now}
     immutable, inventory = [], []
@@ -430,6 +431,7 @@ class FirestoreStore:
                              "requestedEndpointGroups": ["inventory", "device-statistics", "radio-statistics", "aggregate-client-count"],
                              "expiresAt": current_time + timedelta(days=policy.run_retention_days)})
             tx.set(health_ref, {"collectorId": self.config.collector_id, "status": "collecting", "version": VERSION,
+                                "sourceCommit": os.getenv("COLLECTOR_SOURCE_COMMIT"), "intervalSeconds": policy.interval_seconds,
                                 "lastHeartbeatAt": current_time, "attemptId": attempt_id, "runId": run_id, "leaseExpiresAt": lease}, merge=True)
             return {"state": "acquired"}
         return self._transaction(operation)
@@ -468,6 +470,7 @@ class FirestoreStore:
             tx.set(run_ref, {**completion, "leaseExpiresAt": current_time}, merge=True)
             tx.set(health_ref, {"status": status, "lastHeartbeatAt": current_time, "leaseExpiresAt": current_time,
                                 "lastSuccessfulRunAt": current_time if not failure else health.get("lastSuccessfulRunAt"),
+                                "lastSuccessfulRunId": run_id if not failure else health.get("lastSuccessfulRunId"),
                                 "consecutiveFailures": health.get("consecutiveFailures", 0) + 1 if failure else 0,
                                 "lastErrorCode": failure}, merge=True)
             return {"state": status, "run": {**run, **completion}}
@@ -526,7 +529,8 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
     attempt_id = str(uuid.uuid4())
     lease = store.acquire(run_id, attempt_id, now, policy)
     if lease["state"] != "acquired":
-        result = {"runId": run_id, "status": lease["state"], "outcome": lease.get("run", {}).get("status")}
+        result = {"runId": run_id, "status": lease["state"], "outcome": lease.get("run", {}).get("status"),
+                  "counts": lease.get("run", {}).get("counts", {})}
         if lease["state"] == "replayed":
             result["persistence"] = store.verify_completion(run_id)
         return result
