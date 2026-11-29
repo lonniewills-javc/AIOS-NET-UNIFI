@@ -44,7 +44,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == "/healthz":
+        if self.path == "/health":
             status, data = 200, {"status": "ok", "sourceCommit": os.getenv("COLLECTOR_SOURCE_COMMIT")}
         elif self.path == "/v1/connectivity":
             try:
