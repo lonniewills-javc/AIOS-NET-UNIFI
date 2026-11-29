@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from calendar import monthrange
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -33,6 +34,68 @@ FREQUENCIES = {0.9, 2.4, 5, 6, 60}
 MAX_DEVICES = 16
 MAX_RADIOS_PER_DEVICE = 4
 EXPIRY_BATCH_LIMIT = 128
+FAILURE_STAGES = {"configuration", "firestore_client", "policy_initialize", "policy_read", "lease_acquire",
+                  "controller_discovery", "site_discovery", "controller_info", "controller_snapshot",
+                  "normalization", "completion_transaction", "persistence_readback", "worker"}
+EXCEPTION_MODULES = {
+    "builtins": {"ValueError", "TypeError", "KeyError", "AttributeError", "RuntimeError", "TimeoutError", "OSError",
+                 "ImportError", "ModuleNotFoundError", "FileNotFoundError", "PermissionError"},
+    "json.decoder": {"JSONDecodeError"}, "urllib.error": {"HTTPError", "URLError"}, "ssl": {"SSLError"},
+    "google.api_core.exceptions": {"PermissionDenied", "Unauthenticated", "Forbidden", "Unauthorized", "NotFound",
+                                   "InvalidArgument", "FailedPrecondition", "DeadlineExceeded", "ServiceUnavailable",
+                                   "InternalServerError", "Aborted", "Conflict", "AlreadyExists", "ResourceExhausted",
+                                   "TooManyRequests", "RetryError", "Cancelled", "Unknown", "GoogleAPICallError"},
+    "google.auth.exceptions": {"DefaultCredentialsError", "RefreshError", "TransportError"},
+}
+ERROR_REASONS = {"IAM_PERMISSION_DENIED", "SERVICE_DISABLED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}
+
+
+@contextmanager
+def failure_stage(stage):
+    """Annotate the original exception without changing catch or retry behavior."""
+    try:
+        yield
+    except Exception as error:
+        try:
+            previous = BaseException.__getattribute__(error, "__dict__").get("_collector_failure_stage")
+            if isinstance(stage, str) and stage in FAILURE_STAGES and previous not in FAILURE_STAGES:
+                error._collector_failure_stage = stage
+        except Exception:
+            pass  # Diagnostics must never mask or replace the original error.
+        raise
+
+
+def failure_details(error):
+    """Project fixed stage/class/reason enums; never inspect exception text."""
+    result = {"failureStage": "worker", "exceptionClasses": []}
+    seen, reasons = set(), []
+    while isinstance(error, Exception) and id(error) not in seen and len(seen) < 4:
+        seen.add(id(error))
+        kind = type(error)
+        name = kind.__name__ if kind.__name__ in EXCEPTION_MODULES.get(kind.__module__, set()) else "OtherError"
+        result["exceptionClasses"].append(name)
+        stage = BaseException.__getattribute__(error, "__dict__").get("_collector_failure_stage")
+        if result["failureStage"] == "worker" and isinstance(stage, str) and stage in FAILURE_STAGES:
+            result["failureStage"] = stage
+        if kind.__module__ == "google.api_core.exceptions" and name != "OtherError":
+            try:
+                reason = error.reason
+            except Exception:
+                reason = None
+            if isinstance(reason, str) and reason in ERROR_REASONS and reason not in reasons:
+                reasons.append(reason)
+        following = BaseException.__getattribute__(error, "__cause__")
+        if not isinstance(following, Exception) and kind.__module__ == "google.api_core.exceptions" and name == "RetryError":
+            try:
+                following = error.cause
+            except Exception:
+                following = None
+        if not isinstance(following, Exception):
+            following = BaseException.__getattribute__(error, "__context__")
+        error = following
+    if reasons:
+        result["errorReasons"] = reasons
+    return result
 
 
 class CollectorError(Exception):
@@ -177,6 +240,7 @@ class ConfiguredUniFi:
         if not self.key or (not self.base and (not self.console_sha256 or re.fullmatch(r"[a-f0-9]{64}", self.console_sha256) is None)):
             raise CollectorError("PROTECTED_CONTROLLER_CONFIGURATION_UNAVAILABLE")
 
+    @failure_stage("controller_discovery")
     def _client(self):
         if self.client is not None:
             return self.client
@@ -228,6 +292,7 @@ def _radio_map(rows):
     return result, sorted(set(flags))
 
 
+@failure_stage("normalization")
 def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now):
     """Build typed inventory, immutable observations, and a privacy-safe report."""
     if not isinstance(snapshot, dict) or snapshot.get("siteId") != config.source_site_id:
@@ -391,12 +456,14 @@ class FirestoreStore:
         self.clock = clock
         self.health_path = f"{DOMAIN}/collectorHealth/{config.collector_id}"
 
+    @failure_stage("policy_read")
     def policy(self):
         return Policy.from_record(self.client.document(f"{DOMAIN}/collectionPolicies/{self.config.collector_id}").get().to_dict())
 
     def _transaction(self, operation):
         return self.transactional(operation)(self.client.transaction(max_attempts=3))
 
+    @failure_stage("policy_initialize")
     def initialize_policy(self, value):
         """Explicit release initialization; never overwrite an existing policy."""
         Policy.from_record(value)
@@ -414,6 +481,7 @@ class FirestoreStore:
         self.policy()  # Independent readback, including an existing disabled policy.
         return created
 
+    @failure_stage("lease_acquire")
     def acquire(self, run_id, attempt_id, now, policy):
         run_ref = self.client.document(f"{DOMAIN}/collectionRuns/{run_id}")
         health_ref = self.client.document(self.health_path)
@@ -436,6 +504,7 @@ class FirestoreStore:
             return {"state": "acquired"}
         return self._transaction(operation)
 
+    @failure_stage("completion_transaction")
     def finish(self, run_id, attempt_id, now, policy, bundle=None, failure=None):
         run_ref = self.client.document(f"{DOMAIN}/collectionRuns/{run_id}")
         health_ref = self.client.document(self.health_path)
@@ -476,6 +545,7 @@ class FirestoreStore:
             return {"state": status, "run": {**run, **completion}}
         return self._transaction(operation)
 
+    @failure_stage("persistence_readback")
     def verify_completion(self, run_id):
         """Read the canonical run and each immutable observation after commit."""
         run = self.client.document(f"{DOMAIN}/collectionRuns/{run_id}").get().to_dict()
@@ -536,18 +606,21 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
         return result
     try:
         if config.source_site_id is None:
-            matches = [row["id"] for row in client.pages("/sites") if isinstance(row, dict) and isinstance(row.get("id"), str)
-                       and hashlib.sha256(row["id"].encode()).hexdigest() == config.source_site_sha256]
-            if len(matches) != 1:
-                raise CollectorError("CONFIGURED_SOURCE_SITE_NOT_FOUND")
-            config = replace(config, source_site_id=reference(matches[0]))
+            with failure_stage("site_discovery"):
+                matches = [row["id"] for row in client.pages("/sites") if isinstance(row, dict) and isinstance(row.get("id"), str)
+                           and hashlib.sha256(row["id"].encode()).hexdigest() == config.source_site_sha256]
+                if len(matches) != 1:
+                    raise CollectorError("CONFIGURED_SOURCE_SITE_NOT_FOUND")
+                config = replace(config, source_site_id=reference(matches[0]))
         source_version = None
         try:
-            info = client.get("/info")
-            source_version = text(info.get("applicationVersion"), 64) if isinstance(info, dict) else None
+            with failure_stage("controller_info"):
+                info = client.get("/info")
+                source_version = text(info.get("applicationVersion"), 64) if isinstance(info, dict) else None
         except (HTTPError, URLError, TimeoutError, ValueError):
             pass
-        snapshot = client.snapshot(config.source_site_id, include_clients=False, inventory_only=False)
+        with failure_stage("controller_snapshot"):
+            snapshot = client.snapshot(config.source_site_id, include_clients=False, inventory_only=False)
         bundle = normalize_snapshot(snapshot, config, policy, run_id=run_id, source_version=source_version, now=clock())
     except (HTTPError, URLError, TimeoutError, ValueError, CollectorError):
         result = store.finish(run_id, attempt_id, clock(), policy, failure="CONTROLLER_COLLECTION_FAILED")
@@ -566,17 +639,20 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
 
 
 def run_configured(scheduled_at=None):
-    config = Config.from_environment()
-    if os.environ.get("GOOGLE_CLOUD_PROJECT", "aios-320e3") != "aios-320e3":
-        raise CollectorError("UNEXPECTED_CLOUD_PROJECT")
-    client = ConfiguredUniFi()
-    from google.cloud import firestore
-    from google.api_core.exceptions import PermissionDenied, Unauthenticated
-    database = firestore.Client(project="aios-320e3", database="(default)")
-    store = FirestoreStore(database, config, firestore.transactional)
+    with failure_stage("configuration"):
+        config = Config.from_environment()
+        if os.environ.get("GOOGLE_CLOUD_PROJECT", "aios-320e3") != "aios-320e3":
+            raise CollectorError("UNEXPECTED_CLOUD_PROJECT")
+        client = ConfiguredUniFi()
+    with failure_stage("firestore_client"):
+        from google.cloud import firestore
+        from google.api_core.exceptions import PermissionDenied, Unauthenticated
+        database = firestore.Client(project="aios-320e3", database="(default)")
+        store = FirestoreStore(database, config, firestore.transactional)
     try:
         if os.getenv("UNIFI_INITIALIZE_POLICY") == "accepted-20260714":
-            store.initialize_policy(json.loads(Path(__file__).with_name("collection-policy.json").read_text()))
+            with failure_stage("policy_initialize"):
+                store.initialize_policy(json.loads(Path(__file__).with_name("collection-policy.json").read_text()))
         return collect_once(config, store, client, scheduled_at=scheduled_at)
     except (PermissionDenied, Unauthenticated):
         raise CollectorError("FIRESTORE_ACCESS_DENIED") from None
@@ -592,8 +668,8 @@ def main():
         return 1 if result["status"] == "failed" or result["status"] == "replayed" and result.get("outcome") == "failed" else 0
     except CollectorError as error:
         print(json.dumps({"status": "unavailable", "errorCode": str(error)}))
-    except Exception:
-        print(json.dumps({"status": "unknown", "errorCode": "COLLECTION_RESULT_NOT_CONFIRMED"}))
+    except Exception as error:
+        print(json.dumps({"status": "unknown", "errorCode": "COLLECTION_RESULT_NOT_CONFIRMED", **failure_details(error)}))
     return 1
 
 

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from service import Handler, collection_event, collection_request
-from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS
+from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS, FAILURE_STAGES, EXCEPTION_CLASSES, ERROR_REASONS
 
 RUN_ID = "UNIFI-" + "a" * 32
 GOOD = {"runId": RUN_ID, "status": "succeeded", "counts": {"deviceCount": 7, "radioObservationCount": 12},
@@ -76,6 +76,33 @@ class RunnerTests(unittest.TestCase):
     def test_operational_event_rejects_unverified_success(self):
         with self.assertRaises(ValueError):
             collection_event({"status": "succeeded", "runId": RUN_ID})
+
+    def test_unknown_failure_enums_survive_worker_http_and_event_without_private_fields(self):
+        expected = {"status": "unknown", "errorCode": "COLLECTION_RESULT_NOT_CONFIRMED", "failureStage": "policy_initialize",
+                    "exceptionClasses": ["ValueError", "PermissionDenied"], "errorReasons": ["IAM_PERMISSION_DENIED"]}
+        payload = {**expected, "message": "private response body", "metadata": {"principal": "private"}, "token": "private"}
+        def worker(_):
+            return run_bounded(run_process=lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(payload), returncode=1))
+        self.assertEqual(collection_request({}, runner=worker), (503, expected))
+        with patch.dict("os.environ", {"COLLECTOR_SOURCE_COMMIT": "a" * 40}):
+            self.assertEqual(collection_event(worker(None)), {"event": "unifi_collection_completed", "sourceCommit": "a" * 40, **expected})
+
+    def test_failure_diagnostics_reject_non_enums_oversized_chains_and_changed_outcomes(self):
+        base = {"status": "unknown", "errorCode": "COLLECTION_RESULT_NOT_CONFIRMED", "failureStage": "worker", "exceptionClasses": ["ValueError"]}
+        for changes in ({"failureStage": "private resource"}, {"failureStage": []}, {"exceptionClasses": []},
+                        {"exceptionClasses": ["ValueError"] * 5}, {"exceptionClasses": ["PrivateClass"]},
+                        {"exceptionClasses": [{}]}, {"errorReasons": ["private details"]}, {"errorReasons": [{}]},
+                        {"errorReasons": ["IAM_PERMISSION_DENIED"] * 2}, {"status": "failed"},
+                        {"errorCode": "OTHER_CODE"}):
+            payload = {**base, **changes}
+            result = run_bounded(run_process=lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps(payload), returncode=1))
+            self.assertEqual(result, {"status": "unknown", "errorCode": "COLLECTION_RESPONSE_INVALID"})
+
+    def test_failure_projection_enums_match_worker_emitter(self):
+        from telemetry_collector import FAILURE_STAGES as emitted_stages, EXCEPTION_MODULES, ERROR_REASONS as emitted_reasons
+        self.assertEqual(FAILURE_STAGES, emitted_stages)
+        self.assertEqual(EXCEPTION_CLASSES, set.union(*EXCEPTION_MODULES.values()) | {"OtherError"})
+        self.assertEqual(ERROR_REASONS, emitted_reasons)
 
 
 if __name__ == "__main__":
