@@ -1,0 +1,278 @@
+{
+  "observedDate": "2026-11-29",
+  "project": "AIOS-NET-UNIFI",
+  "mode": "on-demand",
+  "controller": {
+    "address": "192.168.1.19",
+    "hostname": "JAVC-CloudKey",
+    "model": "UCKG2",
+    "discoveryReportedOS": "6.0.19",
+    "discoveryReportedNetwork": "11.0.104",
+    "authenticatedReadVerified": false,
+    "tlsHostname": "unifi.local",
+    "tlsVerified": true,
+    "certificateSha256": "81c1e7b4210f6f25ed34de89feb16d4f39687571a1b159d97acc90228dc88e9e"
+  },
+  "probes": [
+    {
+      "device": "javc-rfid-01",
+      "ethernet": "192.168.1.119",
+      "wifi": "192.168.1.116",
+      "ethernetLinkMbps": 1000,
+      "preferredInterface": "eth0"
+    },
+    {
+      "device": "javc-rfid-02",
+      "wifi": "192.168.1.134",
+      "ethernetConnected": false
+    }
+  ],
+  "association": {
+    "bothPisBssid": "6e:63:f8:96:46:7a",
+    "ssid": "JAVC Operation 6 U6",
+    "channel": 161,
+    "controllerDeviceId": null,
+    "apManagementAddress": null
+  },
+  "primaryMeasurements": [
+    {
+      "interface": "eth0",
+      "kind": "gateway",
+      "target": "192.168.1.1",
+      "exitCode": 0,
+      "rawSummary": "\n--- 192.168.1.1 ping statistics ---\n20 packets transmitted, 20 received, 0% packet loss, time 3893ms\nrtt min/avg/max/mdev = 0.220/0.284/0.337/0.030 ms",
+      "error": null,
+      "sent": 20,
+      "received": 20,
+      "lossPercent": 0,
+      "rttMs": {
+        "min": 0.22,
+        "avg": 0.284,
+        "max": 0.337,
+        "variation": 0.03
+      }
+    },
+    {
+      "interface": "eth0",
+      "kind": "controller",
+      "target": "192.168.1.19",
+      "exitCode": 0,
+      "rawSummary": "\n--- 192.168.1.19 ping statistics ---\n20 packets transmitted, 20 received, 0% packet loss, time 3822ms\nrtt min/avg/max/mdev = 0.660/1.830/3.018/0.896 ms",
+      "error": null,
+      "sent": 20,
+      "received": 20,
+      "lossPercent": 0,
+      "rttMs": {
+        "min": 0.66,
+        "avg": 1.83,
+        "max": 3.018,
+        "variation": 0.896
+      }
+    },
+    {
+      "interface": "eth0",
+      "kind": "wan",
+      "target": "1.1.1.1",
+      "exitCode": 0,
+      "rawSummary": "\n--- 1.1.1.1 ping statistics ---\n20 packets transmitted, 20 received, 0% packet loss, time 3820ms\nrtt min/avg/max/mdev = 10.599/10.800/11.279/0.184 ms",
+      "error": null,
+      "sent": 20,
+      "received": 20,
+      "lossPercent": 0,
+      "rttMs": {
+        "min": 10.599,
+        "avg": 10.8,
+        "max": 11.279,
+        "variation": 0.184
+      }
+    },
+    {
+      "interface": "wlan0",
+      "kind": "gateway",
+      "target": "192.168.1.1",
+      "exitCode": 0,
+      "rawSummary": "\n--- 192.168.1.1 ping statistics ---\n20 packets transmitted, 1 received, 95% packet loss, time 3891ms\nrtt min/avg/max/mdev = 4.491/4.491/4.491/0.000 ms",
+      "error": null,
+      "sent": 20,
+      "received": 1,
+      "lossPercent": 95,
+      "rttMs": {
+        "min": 4.491,
+        "avg": 4.491,
+        "max": 4.491,
+        "variation": 0
+      }
+    },
+    {
+      "interface": "wlan0",
+      "kind": "controller",
+      "target": "192.168.1.19",
+      "exitCode": 0,
+      "rawSummary": "\n--- 192.168.1.19 ping statistics ---\n20 packets transmitted, 20 received, 0% packet loss, time 3812ms\nrtt min/avg/max/mdev = 3.075/5.890/7.816/1.179 ms",
+      "error": null,
+      "sent": 20,
+      "received": 20,
+      "lossPercent": 0,
+      "rttMs": {
+        "min": 3.075,
+        "avg": 5.89,
+        "max": 7.816,
+        "variation": 1.179
+      }
+    },
+    {
+      "interface": "wlan0",
+      "kind": "wan",
+      "target": "1.1.1.1",
+      "exitCode": 0,
+      "rawSummary": "\n--- 1.1.1.1 ping statistics ---\n20 packets transmitted, 20 received, 0% packet loss, time 3815ms\nrtt min/avg/max/mdev = 11.222/12.190/14.575/0.787 ms",
+      "error": null,
+      "sent": 20,
+      "received": 20,
+      "lossPercent": 0,
+      "rttMs": {
+        "min": 11.222,
+        "avg": 12.19,
+        "max": 14.575,
+        "variation": 0.787
+      }
+    }
+  ],
+  "primaryFollowup": [
+    {
+      "interface": "eth0",
+      "kind": "gateway",
+      "target": "192.168.1.1",
+      "exitCode": 0,
+      "rawSummary": "\n--- 192.168.1.1 ping statistics ---\n20 packets transmitted, 20 received, 0% packet loss, time 3907ms\nrtt min/avg/max/mdev = 0.252/0.317/0.369/0.029 ms",
+      "error": null,
+      "sent": 20,
+      "received": 20,
+      "lossPercent": 0,
+      "rttMs": {
+        "min": 0.252,
+        "avg": 0.317,
+        "max": 0.369,
+        "variation": 0.029
+      }
+    },
+    {
+      "interface": "eth0",
+      "kind": "controller",
+      "target": "192.168.1.19",
+      "exitCode": 0,
+      "rawSummary": "\n--- 192.168.1.19 ping statistics ---\n20 packets transmitted, 20 received, 0% packet loss, time 3820ms\nrtt min/avg/max/mdev = 0.722/1.735/3.092/0.853 ms",
+      "error": null,
+      "sent": 20,
+      "received": 20,
+      "lossPercent": 0,
+      "rttMs": {
+        "min": 0.722,
+        "avg": 1.735,
+        "max": 3.092,
+        "variation": 0.853
+      }
+    }
+  ],
+  "wirelessComparison": [
+    {
+      "interface": "wlan0",
+      "target": "192.168.1.1",
+      "exitCode": 0,
+      "summary": [
+        "20 packets transmitted, 20 received, 0% packet loss, time 3809ms",
+        "rtt min/avg/max/mdev = 1.049/3.456/4.278/1.191 ms"
+      ],
+      "error": ""
+    },
+    {
+      "interface": "wlan0",
+      "target": "192.168.1.19",
+      "exitCode": 0,
+      "summary": [
+        "20 packets transmitted, 20 received, 0% packet loss, time 3814ms",
+        "rtt min/avg/max/mdev = 1.585/3.124/6.469/1.206 ms"
+      ],
+      "error": ""
+    },
+    {
+      "interface": "wlan0",
+      "target": "1.1.1.1",
+      "exitCode": 0,
+      "summary": [
+        "20 packets transmitted, 20 received, 0% packet loss, time 3815ms",
+        "rtt min/avg/max/mdev = 11.511/12.253/13.850/0.708 ms"
+      ],
+      "error": ""
+    },
+    {
+      "interface": "wlan0",
+      "target": "192.168.1.119",
+      "exitCode": 0,
+      "summary": [
+        "20 packets transmitted, 20 received, 0% packet loss, time 3812ms",
+        "rtt min/avg/max/mdev = 1.057/2.149/3.541/0.669 ms"
+      ],
+      "error": ""
+    }
+  ],
+  "isolatedHeaderCheck": {
+    "interface": "wlan0",
+    "target": "192.168.1.1",
+    "durationSeconds": 3.95,
+    "headerCounts": [
+      {
+        "interface": "wlan0",
+        "direction": "incoming",
+        "icmpType": 0,
+        "count": 20
+      }
+    ],
+    "pingSummary": "\n--- 192.168.1.1 ping statistics ---\n20 packets transmitted, 20 received, 0% packet loss, time 3811ms\nrtt min/avg/max/mdev = 1.072/3.815/5.156/1.009 ms",
+    "stderr": "",
+    "payloadRecorded": false
+  },
+  "arpWindows": [
+    {
+      "observedAt": "2026-11-29T08:18:45.429159+00:00",
+      "durationSeconds": 10.02,
+      "requestsSent": 508,
+      "respondingAddresses": 101,
+      "duplicateCandidates": []
+    },
+    {
+      "observedAt": "2026-11-29T08:26:16.201051+00:00",
+      "durationSeconds": 10.02,
+      "requestsSent": 508,
+      "respondingAddresses": 98,
+      "duplicateCandidates": []
+    }
+  ],
+  "commonAddressMacChanges": [],
+  "limitations": [
+    "ARP observations cover 192.168.1.0/24 and two short windows; no finding does not prove absence of intermittent conflicts.",
+    "Both Pis associate to one observed AP radio; these tests do not sample every AP.",
+    "RFID01 has Ethernet and Wi-Fi on the same subnet; concurrent bound-interface measurements were variable.",
+    "Physical switch port/uplink relationships and authenticated AP statistics remain unverified."
+  ],
+  "actionResults": {
+    "primary": "RESULT-AR-AIOS-9FEAA521-2E74-41A1-9CED-0C9ED9F9CBC1",
+    "wirelessComparison": "RESULT-AR-AIOS-93066EBC-63E5-4DBE-9B82-6F3F11C66E8A",
+    "followup": "RESULT-AR-AIOS-71BC36D8-91FC-4E72-9D14-03FE2CF986F5",
+    "icmpHeaderCheck": "RESULT-AR-AIOS-337C9311-B555-44F0-919A-8731F12BB703",
+    "controllerDiscovery": "RESULT-AR-AIOS-EBBA3404-923E-4AA4-AD6E-C105090904DE"
+  },
+  "credentialBoundary": {
+    "secret": "JAVC_AIOS_Unifi",
+    "project": "aios-320e3",
+    "runtimeServiceAccount": "javc-unifi-diagnostics@aios-320e3.iam.gserviceaccount.com",
+    "runtimeCreated": true,
+    "secretBindingGranted": false,
+    "deployer": "aios-github-deployer@aios-320e3.iam.gserviceaccount.com",
+    "deniedPermissions": [
+      "secretmanager.versions.access",
+      "secretmanager.secrets.setIamPolicy"
+    ],
+    "evidenceRun": "https://github.com/lonniewills-javc/AIOS/actions/runs/46241897412"
+  }
+}
