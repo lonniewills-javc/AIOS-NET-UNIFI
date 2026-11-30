@@ -1,6 +1,8 @@
 """Read-only UniFi Network diagnostic CLI; credentials stay server-side."""
 import argparse
+import hashlib
 import json
+import math
 import os
 import re
 import ssl
@@ -13,6 +15,91 @@ from urllib.error import HTTPError, URLError
 MAX_PAGINATION_ROWS = 10000
 CLIENT_TYPES = {"WIRELESS", "WIRED", "VPN", "TELEPORT"}
 CLIENT_COVERAGE = "connected clients reported by this controller"
+SWITCH_MODEL = "USW Pro 24 PoE"
+SWITCH_LEGACY_MODEL = "US24PRO"
+MAX_SWITCH_PORTS = 26
+PORT_FAILURE_CODES = {"SWITCH_IDENTITY_UNVERIFIED", "SWITCH_OFFLINE", "SWITCH_PORT_REQUEST_FAILED",
+                      "SWITCH_PORT_RESPONSE_INVALID", "SWITCH_PORT_COUNTERS_UNAVAILABLE"}
+PORT_COUNTER_FIELDS = {"rxBytes": "rx_bytes", "txBytes": "tx_bytes", "rxErrors": "rx_errors",
+                       "txErrors": "tx_errors", "rxDropped": "rx_dropped", "txDropped": "tx_dropped"}
+
+
+def switch_identity():
+    """Private runtime configuration pins one switch; no discovery fallback."""
+    device_id, mac_hash = os.getenv("UNIFI_SWITCH_DEVICE_ID"), os.getenv("UNIFI_SWITCH_MAC_SHA256")
+    if (not isinstance(device_id, str) or re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", device_id) is None or
+            not isinstance(mac_hash, str) or re.fullmatch(r"[a-f0-9]{64}", mac_hash) is None):
+        return None, None
+    return device_id, mac_hash
+
+
+def uint64_text(value):
+    """Keep full unsigned hardware counter precision across JSON and Firestore."""
+    if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]{0,19})", value):
+        number = int(value)
+    elif type(value) is int:
+        number = value
+    else:
+        return None
+    return str(number) if 0 <= number <= 2**64 - 1 else None
+
+
+def switch_port_unavailable(code):
+    return {"state": "unavailable", "failureCode": code, "deviceId": switch_identity()[0],
+            "observedAt": datetime.now(timezone.utc).isoformat(), "switchUptimeSeconds": None, "ports": []}
+
+
+def project_switch_ports(payload):
+    """Project only the pinned core switch's existing counters, never raw data."""
+    switch_id, mac_hash = switch_identity()
+    if switch_id is None:
+        return switch_port_unavailable("SWITCH_IDENTITY_UNVERIFIED")
+    if (not isinstance(payload, dict) or not isinstance(payload.get("meta"), dict) or payload["meta"].get("rc") != "ok" or
+            not isinstance(payload.get("data"), list) or len(payload["data"]) > 128):
+        return switch_port_unavailable("SWITCH_PORT_RESPONSE_INVALID")
+    matches = []
+    for row in payload["data"]:
+        if not isinstance(row, dict):
+            return switch_port_unavailable("SWITCH_PORT_RESPONSE_INVALID")
+        mac = row.get("mac")
+        if (isinstance(mac, str) and re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", mac) and
+                hashlib.sha256(mac.lower().encode()).hexdigest() == mac_hash):
+            matches.append(row)
+    if len(matches) != 1 or matches[0].get("type") != "usw" or matches[0].get("model") != SWITCH_LEGACY_MODEL:
+        return switch_port_unavailable("SWITCH_IDENTITY_UNVERIFIED")
+    switch = matches[0]
+    if type(switch.get("state")) is not int or switch["state"] != 1:
+        return switch_port_unavailable("SWITCH_OFFLINE")
+    ports = switch.get("port_table")
+    if not isinstance(ports, list) or not 1 <= len(ports) <= MAX_SWITCH_PORTS:
+        return switch_port_unavailable("SWITCH_PORT_RESPONSE_INVALID")
+    result, indices, incomplete = [], set(), False
+    for port in ports:
+        if not isinstance(port, dict):
+            return switch_port_unavailable("SWITCH_PORT_RESPONSE_INVALID")
+        index = port.get("port_idx")
+        if isinstance(index, str) and re.fullmatch(r"[1-9][0-9]?", index):
+            index = int(index)
+        if type(index) is not int or not 1 <= index <= MAX_SWITCH_PORTS or index in indices:
+            return switch_port_unavailable("SWITCH_PORT_RESPONSE_INVALID")
+        indices.add(index)
+        fields = {key: uint64_text(port.get(source)) for key, source in PORT_COUNTER_FIELDS.items()}
+        fields.update({key: port.get(source) if type(port.get(source)) is bool else None
+                       for key, source in (("up", "up"), ("enabled", "enable"), ("fullDuplex", "full_duplex"))})
+        speed = port.get("speed")
+        fields["linkSpeedMbps"] = speed if fields["up"] is True and type(speed) in (int, float) and math.isfinite(speed) and 0 < speed <= 10000 else None
+        fields["portIdx"] = index
+        result.append(fields)
+        incomplete |= any(fields[key] is None for key in PORT_COUNTER_FIELDS)
+    uptime = switch.get("uptime")
+    if type(uptime) not in (int, float) or not math.isfinite(uptime) or not 0 <= uptime <= 1e15:
+        uptime = None
+        incomplete = True
+    incomplete |= len(result) != MAX_SWITCH_PORTS
+    return {"state": "partial" if incomplete else "succeeded",
+            "failureCode": "SWITCH_PORT_COUNTERS_UNAVAILABLE" if incomplete else None,
+            "deviceId": switch_id, "observedAt": datetime.now(timezone.utc).isoformat(),
+            "switchUptimeSeconds": uptime, "ports": sorted(result, key=lambda row: row["portIdx"])}
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -38,13 +125,34 @@ class UniFi:
         self.opener = build_opener(HTTPSHandler(context=context), NoRedirect())
 
     def get(self, path, **params):
-        req = Request(self.base + path + ("?" + urlencode(params) if params else ""),
+        return self._get_json(self.base + path + ("?" + urlencode(params) if params else ""))
+
+    def _get_json(self, url):
+        req = Request(url,
                       headers={"X-API-Key": self.key, "Accept": "application/json"}, method="GET")
         with self.opener.open(req, timeout=15) as response:
             raw = response.read(4_000_001)
             if len(raw) > 4_000_000:
                 raise ValueError("API response exceeds size limit")
             return json.loads(raw)
+
+    def switch_port_snapshot(self, devices):
+        # This one fixed sibling endpoint uses the same controller, TLS, key,
+        # response bound and GET-only transport. No caller-selected paths.
+        switch_id, _ = switch_identity()
+        if switch_id is None:
+            return switch_port_unavailable("SWITCH_IDENTITY_UNVERIFIED")
+        matches = [row for row in devices if row.get("id") == switch_id]
+        if (len(matches) != 1 or matches[0].get("model") != SWITCH_MODEL or
+                not isinstance(matches[0].get("features"), list) or "switching" not in matches[0]["features"]):
+            return switch_port_unavailable("SWITCH_IDENTITY_UNVERIFIED")
+        if matches[0].get("state") != "ONLINE":
+            return switch_port_unavailable("SWITCH_OFFLINE")
+        try:
+            payload = self._get_json(self.base[:-len("/integration/v1")] + "/api/s/default/stat/device")
+            return project_switch_ports(payload)
+        except (HTTPError, URLError, TimeoutError, ValueError):
+            return switch_port_unavailable("SWITCH_PORT_REQUEST_FAILED")
 
     def pages(self, path):
         offset = 0
@@ -75,7 +183,7 @@ class UniFi:
                 return
         raise ValueError("Pagination limit reached")
 
-    def snapshot(self, site_id, include_clients=False, inventory_only=False):
+    def snapshot(self, site_id, include_clients=False, inventory_only=False, include_switch_ports=False):
         site = "/sites/" + quote(site_id, safe="")
         devices = []
         for node in self.pages(site + "/devices"):
@@ -117,9 +225,12 @@ class UniFi:
             client_error = "HTTP " + str(exc.code)
         except (URLError, TimeoutError, ValueError):
             client_error = "Unavailable or incomplete client inventory"
+        switch_ports = self.switch_port_snapshot(devices) if include_switch_ports and not inventory_only else None
         result = {"observedAt": datetime.now(timezone.utc).isoformat(), "siteId": site_id,
                   "devices": devices, "connectedClientCount": client_count,
                   "partial": client_count is None or any("statisticsError" in d or "detailsError" in d for d in devices)}
+        if switch_ports is not None:
+            result["switchPortCounters"] = switch_ports
         if inventory_only:
             result["collectionScope"] = "inventory-only"
         if include_clients:

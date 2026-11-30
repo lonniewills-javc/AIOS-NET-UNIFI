@@ -1,10 +1,15 @@
 import io
+import copy
+import hashlib
 import json
 import unittest
 import ssl
 from unittest.mock import patch
 from urllib.error import HTTPError
-from unifi_diagnostics import UniFi, main, private_client_inventory, sanitize_stats
+from unifi_diagnostics import (UniFi, main, private_client_inventory, sanitize_stats, project_switch_ports,
+                              SWITCH_MODEL, SWITCH_LEGACY_MODEL, uint64_text)
+
+SWITCH_DEVICE_ID = "00000000-0000-4000-8000-000000000002"
 
 # Relevant fields from the official Network v10.4.57 OpenAPI response shapes:
 # https://developer.ui.com/network/v10.4.57/openapi.json
@@ -339,6 +344,115 @@ class ClientInventoryTests(unittest.TestCase):
             main()
         self.assertEqual(raised.exception.code, 2)
         client_type.assert_not_called()
+
+class SwitchPortTests(unittest.TestCase):
+    MAC = "02:00:00:00:00:01"
+
+    def setUp(self):
+        self.pin = patch.dict("os.environ", {"UNIFI_SWITCH_DEVICE_ID": SWITCH_DEVICE_ID,
+                                             "UNIFI_SWITCH_MAC_SHA256": hashlib.sha256(self.MAC.encode()).hexdigest()})
+        self.pin.start()
+        self.addCleanup(self.pin.stop)
+
+    def payload(self):
+        return {"meta": {"rc": "ok"}, "data": [{"mac": self.MAC, "type": "usw", "model": SWITCH_LEGACY_MODEL,
+                 "state": 1, "uptime": 4000, "name": "PRIVATE_NAME", "ip": "PRIVATE_IP", "password": "PRIVATE_SECRET",
+                 "port_table": [{"port_idx": index, "rx_bytes": index * 1000000, "tx_bytes": index * 2000000,
+                                 "rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0,
+                                 "up": True, "enable": True, "full_duplex": True, "speed": 1000,
+                                 "name": "PRIVATE_PORT", "mac_table": [{"name": "PRIVATE_CLIENT"}]}
+                                for index in range(1, 27)]}]}
+
+    def devices(self):
+        return [{"id": SWITCH_DEVICE_ID, "model": SWITCH_MODEL, "state": "ONLINE", "features": ["switching"]}]
+
+    def test_port_projection_is_fixed_private_and_full_precision(self):
+        payload = self.payload()
+        payload["data"][0]["port_table"][0]["rx_bytes"] = 2**64 - 1
+        result = project_switch_ports(payload)
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(len(result["ports"]), 26)
+        self.assertEqual(result["ports"][0]["rxBytes"], "18446744073709551615")
+        self.assertEqual(result["ports"][0]["rxErrors"], "0")
+        self.assertEqual(result["ports"][0]["linkSpeedMbps"], 1000)
+        self.assertEqual(result["switchUptimeSeconds"], 4000)
+        serialized = json.dumps(result)
+        for private in (self.MAC, "PRIVATE_", "mac_table", "password", "port_table"):
+            self.assertNotIn(private, serialized)
+
+    def test_invalid_counter_values_are_unknown_not_coerced_or_rounded(self):
+        for value in (None, True, -1, 1.0, 2**64, "01", "+1", "1.0", float("inf"), {}, []):
+            self.assertIsNone(uint64_text(value))
+        self.assertEqual(uint64_text("18446744073709551615"), "18446744073709551615")
+        self.assertEqual(uint64_text(0), "0")
+        payload = self.payload()
+        row = payload["data"][0]["port_table"][0]
+        row.update(rx_bytes=True, rx_errors=-1, tx_dropped=2**64, up=False, speed=10000)
+        result = project_switch_ports(payload)
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual(result["failureCode"], "SWITCH_PORT_COUNTERS_UNAVAILABLE")
+        self.assertIsNone(result["ports"][0]["rxBytes"])
+        self.assertIsNone(result["ports"][0]["linkSpeedMbps"])
+
+    def test_wrong_or_ambiguous_switch_identity_never_exports_other_ports(self):
+        for change in (lambda p: p["data"][0].update(mac="02:00:00:00:00:02"),
+                       lambda p: p["data"][0].update(model="OTHER"),
+                       lambda p: p["data"].append(copy.deepcopy(p["data"][0]))):
+            payload = self.payload(); change(payload)
+            result = project_switch_ports(payload)
+            self.assertEqual(result["state"], "unavailable")
+            self.assertEqual(result["failureCode"], "SWITCH_IDENTITY_UNVERIFIED")
+            self.assertEqual(result["ports"], [])
+        payload = self.payload(); payload["data"][0]["state"] = 0
+        self.assertEqual(project_switch_ports(payload)["failureCode"], "SWITCH_OFFLINE")
+
+    def test_missing_or_invalid_private_identity_fails_before_any_network_read(self):
+        client = UniFi("https://example.com/proxy/network/integration/v1", "synthetic-key")
+        for values in ({}, {"UNIFI_SWITCH_DEVICE_ID": "../../other", "UNIFI_SWITCH_MAC_SHA256": "a" * 64},
+                       {"UNIFI_SWITCH_DEVICE_ID": SWITCH_DEVICE_ID, "UNIFI_SWITCH_MAC_SHA256": "invalid"}):
+            with patch.dict("os.environ", values, clear=True), patch.object(client, "_get_json") as get:
+                result = client.switch_port_snapshot(self.devices())
+                self.assertEqual(result["failureCode"], "SWITCH_IDENTITY_UNVERIFIED")
+                self.assertIsNone(result["deviceId"])
+                get.assert_not_called()
+
+    def test_duplicate_unknown_and_oversized_port_sets_are_rejected(self):
+        for change in (lambda p: p["data"][0]["port_table"][0].update(port_idx=27),
+                       lambda p: p["data"][0]["port_table"][0].update(port_idx=True),
+                       lambda p: p["data"][0]["port_table"][0].update(port_idx=2),
+                       lambda p: p["data"][0]["port_table"].append({"port_idx": 27}),
+                       lambda p: p.update(meta=[])):
+            payload = self.payload(); change(payload)
+            result = project_switch_ports(payload)
+            self.assertEqual(result["failureCode"], "SWITCH_PORT_RESPONSE_INVALID")
+            self.assertEqual(result["ports"], [])
+
+    def test_optional_port_read_uses_only_existing_controller_fixed_get_endpoint(self):
+        client = UniFi("https://example.com/proxy/network/integration/v1", "synthetic-key")
+        with patch.object(client.opener, "open", return_value=io.BytesIO(json.dumps(self.payload()).encode())) as opened:
+            result = client.switch_port_snapshot(self.devices())
+        request = opened.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.com/proxy/network/api/s/default/stat/device")
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(opened.call_args.kwargs["timeout"], 15)
+        self.assertEqual(result["state"], "succeeded")
+        with patch.object(client, "_get_json") as get:
+            self.assertEqual(client.switch_port_snapshot([])["failureCode"], "SWITCH_IDENTITY_UNVERIFIED")
+            get.assert_not_called()
+
+    def test_optional_port_failure_is_safe_and_does_not_replace_core_collection(self):
+        client = UniFi("https://example.com/proxy/network/integration/v1", "synthetic-key")
+        error = HTTPError("https://private.example/secret", 403, "PRIVATE_ERROR", {}, None)
+        with patch.object(client, "pages", side_effect=[self.devices(), []]), \
+                patch.object(client, "get", side_effect=[DEVICE_DETAILS, DEVICE_STATISTICS]), \
+                patch.object(client, "_get_json", side_effect=error):
+            result = client.snapshot("site", include_switch_ports=True)
+        self.assertFalse(result["partial"])
+        self.assertEqual(result["switchPortCounters"]["failureCode"], "SWITCH_PORT_REQUEST_FAILED")
+        self.assertEqual(len(result["devices"]), 1)
+        self.assertNotIn("PRIVATE_ERROR", json.dumps(result))
+        self.assertNotIn("private.example", json.dumps(result))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 {
   "enabled": true,
-  "intervalSeconds": 300,
+  "intervalSeconds": 1800,
   "rawRetentionDays": 90,
   "hourlyRetentionMonths": 13,
   "dailyRetentionMonths": 36,

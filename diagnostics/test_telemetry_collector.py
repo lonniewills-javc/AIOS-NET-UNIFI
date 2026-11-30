@@ -4,12 +4,17 @@ import json
 import hashlib
 import io
 import os
+import sys
+import types
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from telemetry_collector import (Config, ConfiguredUniFi, Policy, CollectorError, DOMAIN, FirestoreStore,
+from telemetry_collector import (Config, ConfiguredUniFi, BoundedUniFi, Policy, CollectorError, DOMAIN, FirestoreStore,
                                  aggregate_updates, collect_once, merge_aggregate, normalize_snapshot)
+from unifi_diagnostics import UniFi, SWITCH_MODEL
+
+SWITCH_DEVICE_ID = "00000000-0000-4000-8000-000000000002"
 
 NOW = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
 CONFIG = Config("controller-test", "site-test", "source-site-test", "collector-test")
@@ -35,6 +40,19 @@ def snapshot():
 
 def bundle(value=None, now=NOW, run_id="test-run"):
     return normalize_snapshot(value or snapshot(), CONFIG, POLICY, run_id=run_id, source_version="11.0.104", now=now)
+
+
+def switch_snapshot():
+    value = snapshot()
+    value["devices"].append({"id": SWITCH_DEVICE_ID, "name": "Core switch", "model": SWITCH_MODEL,
+                             "features": ["switching"], "state": "ONLINE", "interfaces": {"ports": []},
+                             "statistics": {"uptimeSec": 3600, "cpuUtilizationPct": 4, "memoryUtilizationPct": 50}})
+    value["switchPortCounters"] = {"state": "succeeded", "failureCode": None, "deviceId": SWITCH_DEVICE_ID,
+        "observedAt": NOW.isoformat(), "switchUptimeSeconds": 3600,
+        "ports": [{"portIdx": index, "up": True, "enabled": True, "fullDuplex": True, "linkSpeedMbps": 1000,
+                   "rxBytes": "18446744073709551615", "txBytes": "0", "rxErrors": "0", "txErrors": "0",
+                   "rxDropped": "0", "txDropped": "0", "rawSecret": "DO_NOT_PERSIST"} for index in range(1, 27)]}
+    return value
 
 
 class Document:
@@ -141,7 +159,7 @@ class Client:
         return {"applicationVersion": "11.0.104"}
 
     def snapshot(self, site_id, **kwargs):
-        assert kwargs == {"include_clients": False, "inventory_only": False}
+        assert kwargs == {"include_clients": False, "inventory_only": False, "include_switch_ports": True}
         self.calls.append("snapshot")
         if self.error:
             raise self.error
@@ -154,6 +172,32 @@ def setup():
 
 
 class CollectorTests(unittest.TestCase):
+    def test_runtime_initialization_failure_exposes_only_safe_stage_and_class(self):
+        import telemetry_collector as module
+        google, cloud = types.ModuleType("google"), types.ModuleType("google.cloud")
+        sdk = SimpleNamespace(Client=lambda **kwargs: (_ for _ in ()).throw(TypeError("token=private-internal-body")), transactional=transactional)
+        cloud.firestore = sdk
+        google.cloud = cloud
+        with patch.dict(sys.modules, {"google": google, "google.cloud": cloud}), patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()):
+            with self.assertRaisesRegex(CollectorError, "^COLLECTOR_FIRESTORE_CLIENT_TYPE_ERROR$") as error:
+                module.run_configured()
+        self.assertNotIn("private", str(error.exception))
+
+    def test_policy_initialization_error_stage_and_existing_denial_are_preserved(self):
+        import telemetry_collector as module
+        google, cloud = types.ModuleType("google"), types.ModuleType("google.cloud")
+        cloud.firestore = SimpleNamespace(Client=lambda **kwargs: Database(), transactional=transactional)
+        google.cloud = cloud
+        denied = type("PermissionDenied", (Exception,), {})
+        cases = [(RuntimeError("private secret"), "COLLECTOR_POLICY_INITIALIZATION_RUNTIME_ERROR"),
+                 (denied("private permission detail"), "FIRESTORE_ACCESS_DENIED"),
+                 (CollectorError("COLLECTION_DISABLED"), "COLLECTION_DISABLED")]
+        for failure, expected in cases:
+            with patch.dict(sys.modules, {"google": google, "google.cloud": cloud}), patch.dict(os.environ, {"UNIFI_INITIALIZE_POLICY": "accepted-20260714"}), patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()), patch.object(module.FirestoreStore, "initialize_policy", side_effect=failure), patch.object(module, "collect_once") as collect:
+                with self.assertRaisesRegex(CollectorError, "^" + expected + "$"):
+                    module.run_configured()
+                collect.assert_not_called()
+
     def test_disabled_or_invalid_policy_stops_before_controller_access(self):
         for changes in ({"enabled": False}, {"intervalSeconds": 1}, {"intervalSeconds": 420}, {"rawRetentionDays": True}):
             database, store, client = setup()
@@ -389,6 +433,101 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(client.calls, [])
         self.assertEqual(result["persistence"]["observationsVerified"], 0)
+
+
+class SwitchPortPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.identity = patch.dict(os.environ, {"UNIFI_SWITCH_DEVICE_ID": SWITCH_DEVICE_ID,
+                                               "UNIFI_SWITCH_MAC_SHA256": "a" * 64})
+        self.identity.start()
+        self.addCleanup(self.identity.stop)
+
+    def test_port_counters_are_immutable_scoped_full_precision_and_not_aggregated_as_rates(self):
+        value = switch_snapshot()
+        result = bundle(value)
+        ports = [(path, row) for path, row in result["immutable"] if "portIdx" in row]
+        self.assertEqual(len(ports), 26)
+        self.assertEqual(result["counts"]["portCountersState"], "succeeded")
+        self.assertEqual(result["counts"]["portObservationCount"], 26)
+        self.assertEqual(result["counts"]["onlineDeviceCount"], 2)
+        self.assertEqual(result["counts"]["maxRadioRetryRatePct"], 10)
+        self.assertEqual(result["counts"]["missingRadioRetryRateCount"], 0)
+        path, row = ports[0]
+        self.assertEqual(path, f"{DOMAIN}/sites/{CONFIG.site_id}/portObservations/{SWITCH_DEVICE_ID}-port-1_test-run")
+        self.assertEqual(row["rxBytes"], "18446744073709551615")
+        self.assertEqual(row["txBytes"], "0")
+        self.assertEqual(row["counterUnit"], "bytes")
+        self.assertEqual(row["directionBasis"], "switch-port")
+        self.assertEqual(row["switchUptimeSeconds"], 3600)
+        self.assertEqual(row["sourceObservedAt"], NOW)
+        self.assertEqual(row["expiresAt"], NOW + timedelta(days=90))
+        self.assertNotIn("DO_NOT_PERSIST", json.dumps(result, default=str))
+        no_ports = copy.deepcopy(value); no_ports.pop("switchPortCounters")
+        self.assertEqual(aggregate_updates(result, POLICY), aggregate_updates(bundle(no_ports), POLICY))
+
+    def test_optional_invalid_port_data_keeps_core_evidence_and_explicit_failure(self):
+        for change in (lambda v: v["switchPortCounters"].update(deviceId="wrong"),
+                       lambda v: v["switchPortCounters"].update(observedAt=(NOW - timedelta(days=1)).isoformat()),
+                       lambda v: v["switchPortCounters"]["ports"][0].update(portIdx=27),
+                       lambda v: v["switchPortCounters"]["ports"][0].update(portIdx=2)):
+            value = switch_snapshot(); change(value)
+            result = bundle(value)
+            self.assertFalse(result["partial"])
+            self.assertEqual(result["counts"]["deviceCount"], 2)
+            self.assertEqual(result["counts"]["portObservationCount"], 0)
+            self.assertEqual(result["counts"]["portCountersState"], "unavailable")
+            self.assertEqual(result["counts"]["portCountersFailureCode"], "SWITCH_PORT_RESPONSE_INVALID")
+
+    def test_unknown_counters_link_state_and_uptime_are_not_coerced_to_zero(self):
+        value = switch_snapshot()
+        value["switchPortCounters"]["switchUptimeSeconds"] = None
+        row = value["switchPortCounters"]["ports"][0]
+        row.update(rxBytes=True, txBytes=1.5, up=False, linkSpeedMbps=10000)
+        result = bundle(value)
+        port = next(row for _, row in result["immutable"] if row.get("portIdx") == 1)
+        self.assertIsNone(port["rxBytes"]); self.assertIsNone(port["txBytes"])
+        self.assertIsNone(port["linkSpeedMbps"]); self.assertIsNone(port["switchUptimeSeconds"])
+        self.assertEqual(port["rxErrors"], "0")
+        self.assertIn("PORT_COUNTERS_UNAVAILABLE", port["qualityFlags"])
+        self.assertEqual(result["counts"]["portCountersState"], "partial")
+
+    def test_port_persistence_is_verified_idempotent_and_history_keeps_health_summary(self):
+        database, store, _ = setup()
+        client = Client(switch_snapshot())
+        result = collect_once(CONFIG, store, client, clock=lambda: NOW)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["counts"]["portObservationCount"], 26)
+        self.assertEqual(result["persistence"]["observationsVerified"], 30)
+        saved = copy.deepcopy(database.data)
+        repeated = collect_once(CONFIG, store, client, clock=lambda: NOW)
+        self.assertEqual(repeated["status"], "replayed")
+        self.assertEqual(database.data, saved)
+        run = database.data[f"{DOMAIN}/collectionRuns/{result['runId']}"]
+        self.assertEqual(run["observedAt"], NOW)
+        self.assertEqual(run["counts"]["onlineDeviceCount"], 2)
+        path = next(path for path in database.data if "/portObservations/" in path)
+        database.data[path]["rxBytes"] = "1"
+        with self.assertRaisesRegex(CollectorError, "PERSISTENCE_NOT_VERIFIED"):
+            store.verify_completion(result["runId"])
+
+    def test_expired_port_samples_are_removed_only_within_this_site(self):
+        database, store, _ = setup()
+        path = f"{DOMAIN}/sites/{CONFIG.site_id}/portObservations/expired"
+        database.data[path] = {"expiresAt": NOW - timedelta(days=1)}
+        other = f"{DOMAIN}/sites/other/portObservations/expired"
+        database.data[other] = {"expiresAt": NOW - timedelta(days=1)}
+        self.assertEqual(store.cleanup_expired(NOW), 1)
+        self.assertNotIn(path, database.data); self.assertIn(other, database.data)
+
+    def test_optional_fixed_port_request_shares_the_existing_request_budget(self):
+        client = BoundedUniFi("https://example.com/proxy/network/integration/v1", "synthetic-key")
+        client.requests_left = 1
+        with patch.object(UniFi, "_get_json", return_value={"applicationVersion": "test"}) as requested:
+            client.get("/info")
+            result = client.switch_port_snapshot(switch_snapshot()["devices"])
+        self.assertEqual(result["failureCode"], "SWITCH_PORT_REQUEST_FAILED")
+        self.assertEqual(requested.call_count, 1)
+        self.assertEqual(client.requests_left, 0)
 
 
 if __name__ == "__main__":
