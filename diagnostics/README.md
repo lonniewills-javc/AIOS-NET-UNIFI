@@ -1,6 +1,21 @@
-# UniFi diagnostic API client (phase 0)
+# UniFi diagnostic API client
 
 No UI or controller changes. Python 3.10+, standard library only. Run from a trusted runtime with access to the controller, or use the official cloud connector if supported by the console and account.
+
+## Governed passive telemetry persistence
+
+The configured Cloud Run collector sends typed `NetworkTelemetry` operations to the existing AIOS Command Service through `/v1/object-commands`. It uses its own Google service identity and the fixed owner audience. `run_configured` does not create a Firestore client or fall back to direct datastore access. The legacy in-process store remains only for regression coverage and the original persistence semantics.
+
+The domain owner derives datastore paths, validates the fixed project/controller/site scope, and owns policy initialization, run leases, immutable observations, inventory, aggregates, retention and independent readback. The collector sends closed record kinds and values; it cannot select arbitrary datastore paths. Exact unsigned 64-bit counters remain strings. Missing radio metrics remain missing and do not become zero or imply an RF measurement.
+
+The approved policy remains a passive collection every thirty minutes, with raw observations for ninety days, run records for thirty days, hourly aggregates for thirteen months and daily aggregates for thirty-six months. Manual active tests and packet capture remain separate. A successful run requires the owner to confirm persistence and independently verify the stored observations.
+
+The owner adapter is in `owner/`. Its service caller guard must be deployed and verified before an administrator adds any required invocation bindings. Collector and release identities are restricted to their respective telemetry operations; neither can invoke general human commands by supplying identity headers. The private AIOS release mirror pins this repository's commit and file hashes. Runtime release acceptance additionally requires a real collector response, owner readback, a regular scheduled collection and fresh data in the protected dashboard. Source tests alone do not establish live acceptance.
+
+Run the contracts locally with:
+
+    python -m unittest discover -s diagnostics -p 'test_*.py'
+    node --test owner/*.test.mjs
 
 ## Configuration
 
@@ -96,4 +111,5 @@ Tests use synthetic identifiers and documented response fields. They cover aggre
 - Add a narrow authenticated service read interface for dashboard consumption. The existing governed operator read does not by itself implement a dashboard feed.
 - Add scheduled Firestore collection under existing governed domain, retention, retry/backoff and historical analysis.
 - Connect only verified private inventory to the authenticated operator view. The private named-client dashboard feed is not implemented by this source package, and no live UI claim is made. No network mutation endpoints.
+
 

@@ -1,4 +1,4 @@
-"""Bounded read-only UniFi collection into the existing governed Firestore domain.
+"""Bounded read-only UniFi collection through the existing governed owner.
 
 No client identities, arbitrary API paths, network mutations, or raw payloads are
 persisted. Configuration and collection policy must already exist; this module
@@ -24,6 +24,8 @@ import uuid
 
 from unifi_diagnostics import (UniFi, NoRedirect, SWITCH_MODEL, MAX_SWITCH_PORTS,
                                PORT_FAILURE_CODES, PORT_COUNTER_FIELDS, uint64_text, switch_identity)
+from telemetry_service_store import TelemetryServiceError
+from telemetry_service_transport import create_service_bus_store
 
 DOMAIN = "domains/aiosNet/projects/AIOS-NET-UNIFI"
 VERSION = "0.1.0"
@@ -495,7 +497,7 @@ class FirestoreStore:
         self.policy()  # Independent readback, including an existing disabled policy.
         return created
 
-    def acquire(self, run_id, attempt_id, now, policy):
+    def acquire(self, run_id, attempt_id, now, policy, *, scheduled_at=None):
         run_ref = self.client.document(f"{DOMAIN}/collectionRuns/{run_id}")
         health_ref = self.client.document(self.health_path)
         def operation(tx):
@@ -608,7 +610,7 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
     identity = f"{config.collector_id}:{config.controller_id}:{config.site_id}:{slot}"
     run_id = "UNIFI-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
     attempt_id = str(uuid.uuid4())
-    lease = store.acquire(run_id, attempt_id, now, policy)
+    lease = store.acquire(run_id, attempt_id, now, policy, scheduled_at=scheduled)
     if lease["state"] != "acquired":
         result = {"runId": run_id, "status": lease["state"], "outcome": lease.get("run", {}).get("status"),
                   "counts": lease.get("run", {}).get("counts", {})}
@@ -633,7 +635,7 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
     except (HTTPError, URLError, TimeoutError, ValueError, CollectorError):
         result = store.finish(run_id, attempt_id, clock(), policy, failure="CONTROLLER_COLLECTION_FAILED")
     else:
-        # A lost Firestore acknowledgement is not followed by another collection.
+        # A lost owner acknowledgement is not followed by another collection.
         # The next invocation resolves this same run from durable state first.
         result = store.finish(run_id, attempt_id, clock(), policy, bundle=bundle)
     summary = {"runId": run_id, "status": result["state"], "counts": result.get("run", {}).get("counts", {}),
@@ -687,16 +689,15 @@ def run_configured(scheduled_at=None):
             raise CollectorError("UNEXPECTED_CLOUD_PROJECT")
         stage = "PROTECTED_CONFIGURATION"
         client = ConfiguredUniFi()
-        stage = "FIRESTORE_IMPORT"
-        from google.cloud import firestore
-        stage = "FIRESTORE_CLIENT"
-        database = firestore.Client(project="aios-320e3", database="(default)")
-        store = FirestoreStore(database, config, firestore.transactional)
+        stage = "SERVICE_BUS_CLIENT"
+        store = create_service_bus_store(config)
         stage = "POLICY_INITIALIZATION"
         if os.getenv("UNIFI_INITIALIZE_POLICY") == "accepted-20260714":
             store.initialize_policy(json.loads(Path(__file__).with_name("collection-policy.json").read_text()))
         stage = "COLLECTION"
         return collect_once(config, store, client, scheduled_at=scheduled_at)
+    except TelemetryServiceError as error:
+        raise CollectorError(str(error)) from None
     except CollectorError:
         raise
     except Exception as error:
@@ -720,3 +721,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

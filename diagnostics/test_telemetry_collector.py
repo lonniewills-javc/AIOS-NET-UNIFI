@@ -174,51 +174,33 @@ def setup():
 class CollectorTests(unittest.TestCase):
     def test_runtime_initialization_failure_exposes_only_safe_stage_and_class(self):
         import telemetry_collector as module
-        google, cloud = types.ModuleType("google"), types.ModuleType("google.cloud")
-        sdk = SimpleNamespace(Client=lambda **kwargs: (_ for _ in ()).throw(TypeError("token=private-internal-body")), transactional=transactional)
-        cloud.firestore = sdk
-        google.cloud = cloud
-        with patch.dict(sys.modules, {"google": google, "google.cloud": cloud}), patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()):
-            with self.assertRaisesRegex(CollectorError, "^COLLECTOR_FIRESTORE_CLIENT_TYPE_ERROR$") as error:
+        with patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()), patch.object(module, "create_service_bus_store", side_effect=TypeError("token=private-internal-body")), patch.object(module, "FirestoreStore") as database:
+            with self.assertRaisesRegex(CollectorError, "^COLLECTOR_SERVICE_BUS_CLIENT_TYPE_ERROR$") as error:
                 module.run_configured()
+            database.assert_not_called()
         self.assertNotIn("private", str(error.exception))
 
-    def test_policy_initialization_error_stage_and_existing_denial_are_preserved(self):
+    def test_policy_initialization_error_stage_and_owner_denial_are_preserved(self):
         import telemetry_collector as module
-        google, cloud = types.ModuleType("google"), types.ModuleType("google.cloud")
-        cloud.firestore = SimpleNamespace(Client=lambda **kwargs: Database(), transactional=transactional)
-        google.cloud = cloud
-        denied = type("PermissionDenied", (Exception,), {})
+        from telemetry_service_store import TelemetryServiceError
         cases = [(RuntimeError("private secret"), "COLLECTOR_POLICY_INITIALIZATION_RUNTIME_ERROR"),
-                 (denied("private permission detail"), "FIRESTORE_ACCESS_DENIED"),
+                 (TelemetryServiceError("TELEMETRY_SERVICE_ACCESS_DENIED"), "TELEMETRY_SERVICE_ACCESS_DENIED"),
                  (CollectorError("COLLECTION_DISABLED"), "COLLECTION_DISABLED")]
         for failure, expected in cases:
-            with patch.dict(sys.modules, {"google": google, "google.cloud": cloud}), patch.dict(os.environ, {"UNIFI_INITIALIZE_POLICY": "accepted-20260714"}), patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()), patch.object(module.FirestoreStore, "initialize_policy", side_effect=failure), patch.object(module, "collect_once") as collect:
+            store = SimpleNamespace(initialize_policy=lambda value: (_ for _ in ()).throw(failure))
+            with patch.dict(os.environ, {"UNIFI_INITIALIZE_POLICY": "accepted-20260714"}), patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()), patch.object(module, "create_service_bus_store", return_value=store), patch.object(module, "collect_once") as collect, patch.object(module, "FirestoreStore") as database:
                 with self.assertRaisesRegex(CollectorError, "^" + expected + "$"):
                     module.run_configured()
                 collect.assert_not_called()
+                database.assert_not_called()
 
-    def test_sdk_rollback_wrapper_retains_fixed_underlying_failure_class(self):
+    def test_runtime_does_not_substitute_a_database_on_owner_failure(self):
         import telemetry_collector as module
-        google, cloud = types.ModuleType("google"), types.ModuleType("google.cloud")
-        cloud.firestore = SimpleNamespace(Client=lambda **kwargs: Database(), transactional=transactional)
-        google.cloud = cloud
-        for name, expected in (("PermissionDenied", "FIRESTORE_ACCESS_DENIED"),
-                               ("Unauthenticated", "FIRESTORE_ACCESS_DENIED"),
-                               ("FailedPrecondition", "COLLECTOR_POLICY_INITIALIZATION_FAILED_PRECONDITION")):
-            original = type(name, (Exception,), {})("private upstream token and response")
-            def sdk_failure(*args, **kwargs):
-                try:
-                    raise original
-                finally:
-                    # The pinned SDK rolls back even when begin_transaction
-                    # failed before setting an ID, masking it with ValueError.
-                    raise ValueError("The transaction has no transaction ID")
-            with patch.dict(sys.modules, {"google": google, "google.cloud": cloud}), patch.dict(os.environ, {"UNIFI_INITIALIZE_POLICY": "accepted-20260714"}), patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()), patch.object(module.FirestoreStore, "initialize_policy", side_effect=sdk_failure), patch.object(module, "collect_once") as collect:
-                with self.assertRaisesRegex(CollectorError, "^" + expected + "$") as result:
-                    module.run_configured()
-                self.assertNotIn("private", str(result.exception))
-                collect.assert_not_called()
+        from telemetry_service_store import TelemetryServiceError
+        with patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()), patch.object(module, "create_service_bus_store", side_effect=TelemetryServiceError("TELEMETRY_SERVICE_TRANSPORT_UNAVAILABLE")), patch.object(module, "FirestoreStore") as database:
+            with self.assertRaisesRegex(CollectorError, "^TELEMETRY_SERVICE_TRANSPORT_UNAVAILABLE$"):
+                module.run_configured()
+            database.assert_not_called()
 
     def test_exception_class_projection_is_bounded_and_honors_explicit_cause(self):
         import telemetry_collector as module
@@ -570,3 +552,4 @@ class SwitchPortPersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
