@@ -198,6 +198,44 @@ class CollectorTests(unittest.TestCase):
                     module.run_configured()
                 collect.assert_not_called()
 
+    def test_sdk_rollback_wrapper_retains_fixed_underlying_failure_class(self):
+        import telemetry_collector as module
+        google, cloud = types.ModuleType("google"), types.ModuleType("google.cloud")
+        cloud.firestore = SimpleNamespace(Client=lambda **kwargs: Database(), transactional=transactional)
+        google.cloud = cloud
+        for name, expected in (("PermissionDenied", "FIRESTORE_ACCESS_DENIED"),
+                               ("Unauthenticated", "FIRESTORE_ACCESS_DENIED"),
+                               ("FailedPrecondition", "COLLECTOR_POLICY_INITIALIZATION_FAILED_PRECONDITION")):
+            original = type(name, (Exception,), {})("private upstream token and response")
+            def sdk_failure(*args, **kwargs):
+                try:
+                    raise original
+                finally:
+                    # The pinned SDK rolls back even when begin_transaction
+                    # failed before setting an ID, masking it with ValueError.
+                    raise ValueError("The transaction has no transaction ID")
+            with patch.dict(sys.modules, {"google": google, "google.cloud": cloud}), patch.dict(os.environ, {"UNIFI_INITIALIZE_POLICY": "accepted-20260714"}), patch.object(module.Config, "from_environment", return_value=CONFIG), patch.object(module, "ConfiguredUniFi", return_value=Client()), patch.object(module.FirestoreStore, "initialize_policy", side_effect=sdk_failure), patch.object(module, "collect_once") as collect:
+                with self.assertRaisesRegex(CollectorError, "^" + expected + "$") as result:
+                    module.run_configured()
+                self.assertNotIn("private", str(result.exception))
+                collect.assert_not_called()
+
+    def test_exception_class_projection_is_bounded_and_honors_explicit_cause(self):
+        import telemetry_collector as module
+        wrapper = ValueError("secret")
+        wrapper.__cause__ = type("NotFound", (Exception,), {})("private path")
+        wrapper.__context__ = type("PermissionDenied", (Exception,), {})("unrelated suppressed context")
+        self.assertEqual(module.runtime_error_code("POLICY_INITIALIZATION", wrapper), "COLLECTOR_POLICY_INITIALIZATION_NOT_FOUND")
+        unknown = type("PrivateResponseToken", (Exception,), {})("secret")
+        self.assertEqual(module.runtime_error_code("POLICY_INITIALIZATION", unknown), "COLLECTOR_POLICY_INITIALIZATION_UNCLASSIFIED")
+        cycle = ValueError("private")
+        cycle.__context__ = cycle
+        self.assertEqual(module.runtime_error_code("POLICY_INITIALIZATION", cycle), "COLLECTOR_POLICY_INITIALIZATION_EXCEPTION_CHAIN_CYCLE")
+        chain = [ValueError("private") for _ in range(6)]
+        for outer, inner in zip(chain, chain[1:]):
+            outer.__context__ = inner
+        self.assertEqual(module.runtime_error_code("POLICY_INITIALIZATION", chain[0]), "COLLECTOR_POLICY_INITIALIZATION_EXCEPTION_CHAIN_LIMIT")
+
     def test_disabled_or_invalid_policy_stops_before_controller_access(self):
         for changes in ({"enabled": False}, {"intervalSeconds": 1}, {"intervalSeconds": 420}, {"rawRetentionDays": True}):
             database, store, client = setup()

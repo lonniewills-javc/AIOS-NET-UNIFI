@@ -646,6 +646,37 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
     return summary
 
 
+def runtime_error_code(stage, error):
+    """Project at most five linked exception classes, never their messages.
+
+    Firestore 2.34.1 may raise a rollback ValueError before a transaction has
+    begun. Its original failure remains in __context__; retain that cause's
+    classification without changing the SDK transaction or retry semantics.
+    """
+    kinds = {"TypeError": "TYPE_ERROR", "ValueError": "VALUE_ERROR", "AttributeError": "ATTRIBUTE_ERROR",
+             "KeyError": "KEY_ERROR", "NameError": "NAME_ERROR", "ImportError": "IMPORT_ERROR",
+             "ModuleNotFoundError": "MODULE_NOT_FOUND", "DefaultCredentialsError": "DEFAULT_CREDENTIALS",
+             "InvalidArgument": "INVALID_ARGUMENT", "FailedPrecondition": "FAILED_PRECONDITION",
+             "NotFound": "NOT_FOUND", "AlreadyExists": "ALREADY_EXISTS", "DeadlineExceeded": "DEADLINE_EXCEEDED",
+             "ResourceExhausted": "RESOURCE_EXHAUSTED", "Aborted": "ABORTED", "Conflict": "CONFLICT",
+             "RetryError": "RETRY_ERROR", "RuntimeError": "RUNTIME_ERROR", "TimeoutError": "TIMEOUT_ERROR",
+             "OSError": "OS_ERROR", "FileNotFoundError": "FILE_NOT_FOUND", "PermissionError": "FILE_ACCESS_DENIED"}
+    prefix = "COLLECTOR_" + stage + "_"
+    seen = set()
+    for _ in range(5):
+        if id(error) in seen:
+            return prefix + "EXCEPTION_CHAIN_CYCLE"
+        seen.add(id(error))
+        name = type(error).__name__
+        if name in {"PermissionDenied", "Unauthenticated"}:
+            return "FIRESTORE_ACCESS_DENIED"
+        nested = error.__cause__ if error.__cause__ is not None else error.__context__
+        if nested is None:
+            return prefix + kinds.get(name, "UNCLASSIFIED")
+        error = nested
+    return prefix + "EXCEPTION_CHAIN_LIMIT"
+
+
 def run_configured(scheduled_at=None):
     # Unexpected failures used to lose their stage and class entirely. Keep only
     # fixed codes, never exception messages, tokens, URLs or controller bodies.
@@ -669,18 +700,7 @@ def run_configured(scheduled_at=None):
     except CollectorError:
         raise
     except Exception as error:
-        name = type(error).__name__
-        if name in {"PermissionDenied", "Unauthenticated"}:
-            raise CollectorError("FIRESTORE_ACCESS_DENIED") from None
-        kinds = {"TypeError": "TYPE_ERROR", "ValueError": "VALUE_ERROR", "AttributeError": "ATTRIBUTE_ERROR",
-                 "KeyError": "KEY_ERROR", "NameError": "NAME_ERROR", "ImportError": "IMPORT_ERROR",
-                 "ModuleNotFoundError": "MODULE_NOT_FOUND", "DefaultCredentialsError": "DEFAULT_CREDENTIALS",
-                 "InvalidArgument": "INVALID_ARGUMENT", "FailedPrecondition": "FAILED_PRECONDITION",
-                 "NotFound": "NOT_FOUND", "AlreadyExists": "ALREADY_EXISTS", "DeadlineExceeded": "DEADLINE_EXCEEDED",
-                 "ResourceExhausted": "RESOURCE_EXHAUSTED", "Aborted": "ABORTED", "Conflict": "CONFLICT",
-                 "RetryError": "RETRY_ERROR", "RuntimeError": "RUNTIME_ERROR", "TimeoutError": "TIMEOUT_ERROR",
-                 "OSError": "OS_ERROR", "FileNotFoundError": "FILE_NOT_FOUND", "PermissionError": "FILE_ACCESS_DENIED"}
-        raise CollectorError("COLLECTOR_" + stage + "_" + kinds.get(name, "UNCLASSIFIED")) from None
+        raise CollectorError(runtime_error_code(stage, error)) from None
 
 
 def main():
