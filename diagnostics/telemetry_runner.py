@@ -9,6 +9,12 @@ import sys
 
 MAX_RUNTIME_SECONDS = 210  # Less than the collector's 240-second fenced lease.
 STATUSES = {"succeeded", "partial", "failed", "unknown", "unavailable", "busy", "replayed"}
+PORT_STATES = {"not-collected", "succeeded", "partial", "unavailable"}
+PORT_FAILURE_CODES = {"SWITCH_IDENTITY_UNVERIFIED", "SWITCH_OFFLINE", "SWITCH_PORT_REQUEST_FAILED", "SWITCH_PORT_RESPONSE_INVALID", "SWITCH_PORT_COUNTERS_UNAVAILABLE"}
+COUNT_LIMITS = {"deviceCount": 16, "radioObservationCount": 64, "connectedClientCount": 10000,
+                "statisticsUnavailableCount": 16, "portObservationCount": 26,
+                "onlineDeviceCount": 16, "offlineDeviceCount": 16, "unknownDeviceCount": 16,
+                "missingCpuCount": 16, "missingRadioRetryRateCount": 64}
 
 
 def _safe_result(value):
@@ -26,17 +32,25 @@ def _safe_result(value):
     if value.get("outcome") in {"succeeded", "partial", "failed"}:
         result["outcome"] = value["outcome"]
     if isinstance(value.get("counts"), dict):
-        allowed = {"deviceCount", "radioObservationCount", "connectedClientCount", "statisticsUnavailableCount"}
-        result["counts"] = {key: amount for key, amount in value["counts"].items()
-                            if key in allowed and (amount is None or type(amount) in (int, float) and 0 <= amount <= 10000)}
+        source = value["counts"]
+        counts = {key: amount for key, amount in source.items()
+                  if key in COUNT_LIMITS and (amount is None or type(amount) is int and 0 <= amount <= COUNT_LIMITS[key])}
+        for key in ("maxCpuUtilizationPct", "maxRadioRetryRatePct"):
+            if key in source and (source[key] is None or type(source[key]) in (int, float) and 0 <= source[key] <= 100):
+                counts[key] = source[key]
+        if source.get("portCountersState") in PORT_STATES:
+            counts["portCountersState"] = source["portCountersState"]
+        if "portCountersFailureCode" in source and (source["portCountersFailureCode"] is None or source["portCountersFailureCode"] in PORT_FAILURE_CODES):
+            counts["portCountersFailureCode"] = source["portCountersFailureCode"]
+        result["counts"] = counts
     if value.get("status") in {"succeeded", "partial", "failed", "replayed"}:
         persistence = value.get("persistence")
         if (not isinstance(persistence, dict) or persistence.get("verified") is not True or
-                type(persistence.get("observationsVerified")) is not int or not 0 <= persistence["observationsVerified"] <= 80 or
+                type(persistence.get("observationsVerified")) is not int or not 0 <= persistence["observationsVerified"] <= 106 or
                 persistence.get("status") not in {"succeeded", "partial", "failed"}):
             raise ValueError("Persistence not verified")
         result["persistence"] = {key: persistence[key] for key in ("verified", "observationsVerified", "status")}
-    if type(value.get("expiredDocumentsRemoved")) is int and 0 <= value["expiredDocumentsRemoved"] <= 640:
+    if type(value.get("expiredDocumentsRemoved")) is int and 0 <= value["expiredDocumentsRemoved"] <= 768:
         result["expiredDocumentsRemoved"] = value["expiredDocumentsRemoved"]
     if value.get("retentionCleanup") == "unavailable":
         result["retentionCleanup"] = "unavailable"

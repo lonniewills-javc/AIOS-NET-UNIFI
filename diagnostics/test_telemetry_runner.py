@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from service import Handler, collection_event, collection_request
-from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS
+from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS, _safe_result
 
 RUN_ID = "UNIFI-" + "a" * 32
 GOOD = {"runId": RUN_ID, "status": "succeeded", "counts": {"deviceCount": 7, "radioObservationCount": 12},
@@ -13,6 +13,28 @@ GOOD = {"runId": RUN_ID, "status": "succeeded", "counts": {"deviceCount": 7, "ra
 
 
 class RunnerTests(unittest.TestCase):
+    def test_passive_port_evidence_is_bounded_and_missing_is_not_zero(self):
+        counts = {**GOOD["counts"], "portObservationCount": 26, "portCountersState": "partial",
+                  "portCountersFailureCode": "SWITCH_PORT_COUNTERS_UNAVAILABLE", "maxCpuUtilizationPct": None,
+                  "maxRadioRetryRatePct": 0, "onlineDeviceCount": 7, "privateDevice": "secret"}
+        result = _safe_result({**GOOD, "counts": counts, "persistence": {**GOOD["persistence"], "observationsVerified": 45}})
+        self.assertEqual(result["counts"]["portObservationCount"], 26)
+        self.assertIsNone(result["counts"]["maxCpuUtilizationPct"])
+        self.assertEqual(result["counts"]["maxRadioRetryRatePct"], 0)
+        self.assertEqual(result["counts"]["portCountersState"], "partial")
+        self.assertNotIn("secret", json.dumps(result))
+        for key, value in (("portObservationCount", 27), ("deviceCount", True), ("maxCpuUtilizationPct", 101),
+                           ("portCountersState", "private-message"), ("portCountersFailureCode", "private-message")):
+            safe = _safe_result({**GOOD, "counts": {key: value}})
+            self.assertNotIn(key, safe["counts"])
+
+    def test_port_proofs_and_retention_limits_match_the_bounded_extra_collection(self):
+        result = _safe_result({**GOOD, "persistence": {**GOOD["persistence"], "observationsVerified": 106}, "expiredDocumentsRemoved": 768})
+        self.assertEqual(result["persistence"]["observationsVerified"], 106)
+        self.assertEqual(result["expiredDocumentsRemoved"], 768)
+        with self.assertRaises(ValueError):
+            _safe_result({**GOOD, "persistence": {**GOOD["persistence"], "observationsVerified": 107}})
+
     def test_health_route_returns_only_status_and_source_without_collecting(self):
         handler = SimpleNamespace(path="/health", respond=Mock())
         with patch.dict("os.environ", {"COLLECTOR_SOURCE_COMMIT": "a" * 40, "UNIFI_API_KEY": "private-test-value"}), patch("service.probe") as cloud, patch("service.run_bounded") as collect:

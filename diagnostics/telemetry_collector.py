@@ -22,7 +22,8 @@ from urllib.parse import quote
 from urllib.request import Request, build_opener
 import uuid
 
-from unifi_diagnostics import UniFi, NoRedirect
+from unifi_diagnostics import (UniFi, NoRedirect, SWITCH_MODEL, MAX_SWITCH_PORTS,
+                               PORT_FAILURE_CODES, PORT_COUNTER_FIELDS, uint64_text, switch_identity)
 
 DOMAIN = "domains/aiosNet/projects/AIOS-NET-UNIFI"
 VERSION = "0.1.0"
@@ -144,13 +145,13 @@ class BoundedUniFi(UniFi):
         self.deadline = time.monotonic() + 180
         self.requests_left = 64
 
-    def get(self, path, **params):
+    def _get_json(self, url):
         for attempt in range(2):
             if self.requests_left <= 0 or time.monotonic() >= self.deadline:
                 raise TimeoutError("Collection request budget exhausted")
             self.requests_left -= 1
             try:
-                return super().get(path, **params)
+                return super()._get_json(url)
             except HTTPError as error:
                 if attempt or error.code not in (429, 502, 503, 504):
                     raise
@@ -226,6 +227,67 @@ def _radio_map(rows):
         else:
             result[frequency] = row
     return result, sorted(set(flags))
+
+
+def normalize_switch_ports(value, devices, base, policy, now):
+    """Optional hardware counters never erase independently collected core data."""
+    def unavailable(code="SWITCH_PORT_RESPONSE_INVALID"):
+        return [], "unavailable", code
+    if value is None:
+        return [], "not-collected", None
+    switch_id, _ = switch_identity()
+    if switch_id is None:
+        return unavailable("SWITCH_IDENTITY_UNVERIFIED")
+    if not isinstance(value, dict) or value.get("deviceId") != switch_id:
+        return unavailable()
+    state = value.get("state")
+    if state == "unavailable":
+        code = value.get("failureCode")
+        return unavailable(code if isinstance(code, str) and code in PORT_FAILURE_CODES else "SWITCH_PORT_RESPONSE_INVALID")
+    matches = [row for row in devices if row.get("id") == switch_id]
+    if (len(matches) != 1 or matches[0].get("model") != SWITCH_MODEL or
+            matches[0].get("state") != "ONLINE" or not isinstance(matches[0].get("features"), list) or
+            "switching" not in matches[0]["features"]):
+        return unavailable("SWITCH_IDENTITY_UNVERIFIED")
+    rows = value.get("ports")
+    if state not in ("succeeded", "partial") or not isinstance(rows, list) or not 1 <= len(rows) <= MAX_SWITCH_PORTS:
+        return unavailable()
+    try:
+        source_at = timestamp(value.get("observedAt"))
+    except CollectorError:
+        return unavailable()
+    if abs((now - source_at).total_seconds()) > 240 or source_at > base["observedAt"] + timedelta(seconds=5):
+        return unavailable()
+    uptime = numeric(value.get("switchUptimeSeconds"))
+    incomplete = state == "partial" or uptime is None or len(rows) != MAX_SWITCH_PORTS
+    result, indices = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return unavailable()
+        index = row.get("portIdx")
+        if type(index) is not int or not 1 <= index <= MAX_SWITCH_PORTS or index in indices:
+            return unavailable()
+        indices.add(index)
+        counters = {key: uint64_text(row.get(key)) for key in PORT_COUNTER_FIELDS}
+        flags = []
+        if any(value is None for value in counters.values()):
+            flags.append("PORT_COUNTERS_UNAVAILABLE")
+            incomplete = True
+        if uptime is None:
+            flags.append("SWITCH_UPTIME_UNAVAILABLE")
+        booleans = {key: row.get(key) if type(row.get(key)) is bool else None for key in ("up", "enabled", "fullDuplex")}
+        if booleans["up"] is None:
+            flags.append("PORT_LINK_STATE_UNAVAILABLE")
+        speed = numeric(row.get("linkSpeedMbps"), 1, 10000) if booleans["up"] is True else None
+        observation_id = f"{switch_id}-port-{index}_{base['runId']}"
+        record = {**base, "observationId": observation_id, "deviceId": switch_id, "portIdx": index,
+                  "sourceSchema": "UNIFI_NETWORK_LEGACY_STAT_DEVICE_V1", "sourceObservedAt": source_at,
+                  "counterUnit": "bytes", "directionBasis": "switch-port", "switchUptimeSeconds": uptime,
+                  **booleans, "linkSpeedMbps": speed, **counters, "qualityFlags": flags,
+                  "sampleIntervalSeconds": policy.interval_seconds,
+                  "expiresAt": base["observedAt"] + timedelta(days=policy.raw_retention_days)}
+        result.append((f"{DOMAIN}/sites/{base['siteId']}/portObservations/{observation_id}", record))
+    return result, "partial" if incomplete else "succeeded", "SWITCH_PORT_COUNTERS_UNAVAILABLE" if incomplete else None
 
 
 def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now):
@@ -320,17 +382,32 @@ def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now)
                                  "expiresAt": observed + timedelta(days=policy.raw_retention_days)}
             immutable.append((f"{site_path}/radioObservations/{radio_observation_id}", radio_observation))
         inventory.append((f"{site_path}/accessPoints/{device_id}", {**device, "apId": device_id, "radioIds": radio_ids}))
+    port_records, port_state, port_failure = normalize_switch_ports(snapshot.get("switchPortCounters"), devices, base, policy, now)
+    immutable.extend(port_records)
     partial = snapshot.get("partial") is not False or unavailable > 0
+    device_observations = [data for _, data in immutable if "radioId" not in data and "portIdx" not in data]
+    radio_observations = [data for _, data in immutable if "radioId" in data]
+    cpu_values = [data["cpuUtilizationPct"] for data in device_observations if data.get("cpuUtilizationPct") is not None]
+    retry_values = [data["retryRatePct"] for data in radio_observations if data.get("retryRatePct") is not None]
     counts = {"deviceCount": len(devices), "radioObservationCount": sum("radioId" in data for _, data in immutable),
               "connectedClientCount": numeric(snapshot.get("connectedClientCount"), 0, 10000),
-              "statisticsUnavailableCount": unavailable}
+              "statisticsUnavailableCount": unavailable,
+              "onlineDeviceCount": sum(data["status"] == "ONLINE" for data in device_observations),
+              "offlineDeviceCount": sum(data["status"] == "OFFLINE" for data in device_observations),
+              "unknownDeviceCount": sum(data["status"] not in ("ONLINE", "OFFLINE") for data in device_observations),
+              "maxCpuUtilizationPct": max(cpu_values) if cpu_values else None,
+              "missingCpuCount": len(device_observations) - len(cpu_values),
+              "maxRadioRetryRatePct": max(retry_values) if retry_values else None,
+              "missingRadioRetryRateCount": len(radio_observations) - len(retry_values),
+              "portObservationCount": len(port_records), "portCountersState": port_state,
+              "portCountersFailureCode": port_failure}
     report = {**base, "reportId": f"{config.collector_id}-latest", "partial": partial, **counts,
               "coverage": "controller-reported adopted infrastructure and aggregate connected-client count",
               "intrusionMonitoring": "not provided by this collector"}
     inventory.extend([(f"{site_path}", {**base, "siteId": config.site_id, "sourceSiteId": config.source_site_id,
                                         "status": "partial" if partial else "observed", "lastInventorySyncAt": observed}),
                       (f"{DOMAIN}/reports/{config.collector_id}-latest", report)])
-    return {"immutable": immutable, "inventory": inventory, "partial": partial, "counts": counts}
+    return {"immutable": immutable, "inventory": inventory, "partial": partial, "counts": counts, "observedAt": observed}
 
 
 DEVICE_METRICS = ("cpuUtilizationPct", "memoryUtilizationPct", "txThroughputBps", "rxThroughputBps")
@@ -341,6 +418,10 @@ def aggregate_updates(bundle, policy):
     """One contribution per immutable observation; counted only on atomic commit."""
     updates = []
     for _, observation in bundle["immutable"]:
+        if "portIdx" in observation:
+            # Never average cumulative counters or multiply device aggregates
+            # by the number of switch ports. Rates require two valid samples.
+            continue
         radio = "radioId" in observation
         identity = observation["radioId"] if radio else observation["deviceId"]
         prefix = "radio" if radio else "device"
@@ -428,7 +509,7 @@ class FirestoreStore:
             lease = current_time + timedelta(seconds=240)
             tx.set(run_ref, {"runId": run_id, "collectorId": self.config.collector_id, "attemptId": attempt_id,
                              "startedAt": current_time, "status": "running", "leaseExpiresAt": lease,
-                             "requestedEndpointGroups": ["inventory", "device-statistics", "radio-statistics", "aggregate-client-count"],
+                             "requestedEndpointGroups": ["inventory", "device-statistics", "radio-statistics", "aggregate-client-count", "core-switch-port-counters"],
                              "expiresAt": current_time + timedelta(days=policy.run_retention_days)})
             tx.set(health_ref, {"collectorId": self.config.collector_id, "status": "collecting", "version": VERSION,
                                 "sourceCommit": os.getenv("COLLECTOR_SOURCE_COMMIT"), "intervalSeconds": policy.interval_seconds,
@@ -464,7 +545,7 @@ class FirestoreStore:
                     tx.set(self.client.document(path), merge_aggregate(aggregate_previous[path], contribution))
                     count += 1
             status = "failed" if failure else "partial" if bundle["partial"] else "succeeded"
-            completion = {"status": status, "completedAt": current_time, "documentsWritten": count,
+            completion = {"status": status, "completedAt": current_time, "observedAt": bundle.get("observedAt") if bundle else None, "documentsWritten": count,
                           "errors": [failure] if failure else [], "counts": bundle["counts"] if bundle else {},
                           "observationProofs": [{"path": path, "sha256": record_digest(data)} for path, data in (bundle or {}).get("immutable", [])]}
             tx.set(run_ref, {**completion, "leaseExpiresAt": current_time}, merge=True)
@@ -482,12 +563,12 @@ class FirestoreStore:
         if not run or run.get("status") not in ("succeeded", "partial", "failed"):
             raise CollectorError("PERSISTENCE_NOT_VERIFIED")
         proofs = run.get("observationProofs")
-        if not isinstance(proofs, list) or len(proofs) > MAX_DEVICES * (MAX_RADIOS_PER_DEVICE + 1):
+        if not isinstance(proofs, list) or len(proofs) > MAX_DEVICES * (MAX_RADIOS_PER_DEVICE + 1) + MAX_SWITCH_PORTS:
             raise CollectorError("PERSISTENCE_NOT_VERIFIED")
         site = f"{DOMAIN}/sites/{self.config.site_id}"
         for proof in proofs:
             if (not isinstance(proof, dict) or not isinstance(proof.get("path"), str) or
-                    proof["path"].rsplit("/", 1)[0] not in (f"{site}/observations", f"{site}/radioObservations")):
+                    proof["path"].rsplit("/", 1)[0] not in (f"{site}/observations", f"{site}/radioObservations", f"{site}/portObservations")):
                 raise CollectorError("PERSISTENCE_NOT_VERIFIED")
             value = self.client.document(proof["path"]).get().to_dict()
             if value is None or record_digest(value) != proof.get("sha256"):
@@ -497,7 +578,7 @@ class FirestoreStore:
     def cleanup_expired(self, now):
         """Bounded lifecycle cleanup in this governed site and run collection only."""
         site = f"{DOMAIN}/sites/{self.config.site_id}"
-        paths = [f"{site}/{name}" for name in ("observations", "radioObservations", "hourlyAggregates", "dailyAggregates")]
+        paths = [f"{site}/{name}" for name in ("observations", "radioObservations", "portObservations", "hourlyAggregates", "dailyAggregates")]
         paths.append(f"{DOMAIN}/collectionRuns")
         removed = 0
         for collection_path in paths:
@@ -547,7 +628,7 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
             source_version = text(info.get("applicationVersion"), 64) if isinstance(info, dict) else None
         except (HTTPError, URLError, TimeoutError, ValueError):
             pass
-        snapshot = client.snapshot(config.source_site_id, include_clients=False, inventory_only=False)
+        snapshot = client.snapshot(config.source_site_id, include_clients=False, inventory_only=False, include_switch_ports=True)
         bundle = normalize_snapshot(snapshot, config, policy, run_id=run_id, source_version=source_version, now=clock())
     except (HTTPError, URLError, TimeoutError, ValueError, CollectorError):
         result = store.finish(run_id, attempt_id, clock(), policy, failure="CONTROLLER_COLLECTION_FAILED")
@@ -566,20 +647,40 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
 
 
 def run_configured(scheduled_at=None):
-    config = Config.from_environment()
-    if os.environ.get("GOOGLE_CLOUD_PROJECT", "aios-320e3") != "aios-320e3":
-        raise CollectorError("UNEXPECTED_CLOUD_PROJECT")
-    client = ConfiguredUniFi()
-    from google.cloud import firestore
-    from google.api_core.exceptions import PermissionDenied, Unauthenticated
-    database = firestore.Client(project="aios-320e3", database="(default)")
-    store = FirestoreStore(database, config, firestore.transactional)
+    # Unexpected failures used to lose their stage and class entirely. Keep only
+    # fixed codes, never exception messages, tokens, URLs or controller bodies.
+    stage = "CONFIGURATION"
     try:
+        config = Config.from_environment()
+        if os.environ.get("GOOGLE_CLOUD_PROJECT", "aios-320e3") != "aios-320e3":
+            raise CollectorError("UNEXPECTED_CLOUD_PROJECT")
+        stage = "PROTECTED_CONFIGURATION"
+        client = ConfiguredUniFi()
+        stage = "FIRESTORE_IMPORT"
+        from google.cloud import firestore
+        stage = "FIRESTORE_CLIENT"
+        database = firestore.Client(project="aios-320e3", database="(default)")
+        store = FirestoreStore(database, config, firestore.transactional)
+        stage = "POLICY_INITIALIZATION"
         if os.getenv("UNIFI_INITIALIZE_POLICY") == "accepted-20260714":
             store.initialize_policy(json.loads(Path(__file__).with_name("collection-policy.json").read_text()))
+        stage = "COLLECTION"
         return collect_once(config, store, client, scheduled_at=scheduled_at)
-    except (PermissionDenied, Unauthenticated):
-        raise CollectorError("FIRESTORE_ACCESS_DENIED") from None
+    except CollectorError:
+        raise
+    except Exception as error:
+        name = type(error).__name__
+        if name in {"PermissionDenied", "Unauthenticated"}:
+            raise CollectorError("FIRESTORE_ACCESS_DENIED") from None
+        kinds = {"TypeError": "TYPE_ERROR", "ValueError": "VALUE_ERROR", "AttributeError": "ATTRIBUTE_ERROR",
+                 "KeyError": "KEY_ERROR", "NameError": "NAME_ERROR", "ImportError": "IMPORT_ERROR",
+                 "ModuleNotFoundError": "MODULE_NOT_FOUND", "DefaultCredentialsError": "DEFAULT_CREDENTIALS",
+                 "InvalidArgument": "INVALID_ARGUMENT", "FailedPrecondition": "FAILED_PRECONDITION",
+                 "NotFound": "NOT_FOUND", "AlreadyExists": "ALREADY_EXISTS", "DeadlineExceeded": "DEADLINE_EXCEEDED",
+                 "ResourceExhausted": "RESOURCE_EXHAUSTED", "Aborted": "ABORTED", "Conflict": "CONFLICT",
+                 "RetryError": "RETRY_ERROR", "RuntimeError": "RUNTIME_ERROR", "TimeoutError": "TIMEOUT_ERROR",
+                 "OSError": "OS_ERROR", "FileNotFoundError": "FILE_NOT_FOUND", "PermissionError": "FILE_ACCESS_DENIED"}
+        raise CollectorError("COLLECTOR_" + stage + "_" + kinds.get(name, "UNCLASSIFIED")) from None
 
 
 def main():
