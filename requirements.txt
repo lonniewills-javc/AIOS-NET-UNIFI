@@ -1,1 +1,3 @@
-google-cloud-firestore==2.34.1
+# The collector uses the Python standard library. Datastore persistence is owned
+# by the existing governed Command Service / Syndeso Service Bus.
+
