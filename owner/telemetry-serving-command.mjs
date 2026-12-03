@@ -36,8 +36,8 @@ export function createTelemetryServiceBoundary({verifyIdToken, subjectPins, now 
     SUBJECT.test(subjectPins.release) && subjectPins.collector !== subjectPins.release, 'SERVICE_SUBJECT_PINS_REQUIRED');
   const contexts = new WeakMap();
   async function gate(req, res, next) {
-    // Preserve the existing minimal health endpoint. Cloud Run IAM still applies.
-    if (req.method === 'GET' && req.path === '/healthz') return next();
+    // Preserve the existing minimal health endpoints. Cloud Run IAM still applies.
+    if (req.method === 'GET' && ['/healthz', '/v1/runtime-health'].includes(req.path)) return next();
     try {
       // All current trusted proxies use Authorization. Reject the alternate IAM
       // carrier so the principal checked here is the principal admitted by IAM.
