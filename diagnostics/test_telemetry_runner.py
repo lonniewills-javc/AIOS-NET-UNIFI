@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from service import Handler, collection_event, collection_request
-from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS, _safe_result
+from telemetry_runner import run_bounded, MAX_RUNTIME_SECONDS, _safe_result, PACKET_FIELDS
 
 RUN_ID = "UNIFI-" + "a" * 32
 GOOD = {"runId": RUN_ID, "status": "succeeded", "counts": {"deviceCount": 7, "radioObservationCount": 12},
@@ -13,6 +13,24 @@ GOOD = {"runId": RUN_ID, "status": "succeeded", "counts": {"deviceCount": 7, "ra
 
 
 class RunnerTests(unittest.TestCase):
+    def test_packet_persistence_coverage_and_source_are_bounded_without_raw_fields(self):
+        coverage = {"portObservations": 26, "packetUnitObservations": 26, "timestampedObservations": 26,
+                    "freshTimestampObservations": 25, "fields": {key: 26 for key in PACKET_FIELDS}}
+        coverage["fields"]["txMulticastPackets"] = 25
+        proof = {**GOOD["persistence"], "sourceCommit": "a" * 40, "packetCounterCoverage": coverage}
+        self.assertEqual(_safe_result({**GOOD, "persistence": proof})["persistence"], proof)
+        private = {**coverage, "documentPaths": ["PRIVATE_PATH"], "fields": {**coverage["fields"], "rawResponse": "PRIVATE_RAW"}}
+        result = _safe_result({**GOOD, "persistence": {**proof, "packetCounterCoverage": private, "token": "PRIVATE_TOKEN"}})
+        self.assertNotIn("PRIVATE_", json.dumps(result))
+        for changed in ({**coverage, "portObservations": True}, {**coverage, "freshTimestampObservations": 27},
+                        {**coverage, "packetUnitObservations": 25}, {**coverage, "fields": {"rxPackets": 0}},
+                        {**coverage, "timestampedObservations": 0}):
+            with self.assertRaises(ValueError):
+                _safe_result({**GOOD, "persistence": {**proof, "packetCounterCoverage": changed}})
+        for source in ("main", "A" * 40, True, {"secret": "PRIVATE"}):
+            with self.assertRaises(ValueError):
+                _safe_result({**GOOD, "persistence": {**proof, "sourceCommit": source}})
+
     def test_passive_port_evidence_is_bounded_and_missing_is_not_zero(self):
         counts = {**GOOD["counts"], "portObservationCount": 26, "portCountersState": "partial",
                   "portCountersFailureCode": "SWITCH_PORT_COUNTERS_UNAVAILABLE", "maxCpuUtilizationPct": None,
@@ -102,3 +120,4 @@ class RunnerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
