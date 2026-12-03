@@ -53,6 +53,11 @@ function setup(options = {}) {
   const request = (operation, fields = {}, role = 'collector') => owner({...SCOPE, operation, ...fields}, {verified: true, role});
   return {db, owner, request, move: seconds => {time = new Date(time.getTime() + seconds * 1000);}, clock: () => new Date(time)};
 }
+function packetCoverage(count, measured = count) {
+  return {portObservations: count, packetUnitObservations: measured, timestampedObservations: measured,
+    freshTimestampObservations: measured, fields: Object.fromEntries(['rxPackets', 'txPackets', 'rxBroadcastPackets',
+      'txBroadcastPackets', 'rxMulticastPackets', 'txMulticastPackets'].map(key => [key, measured]))};
+}
 const acquire = (s, attemptId = ATTEMPT) => s.request('acquire', {runId: telemetryRunId(s.clock()), attemptId, scheduledAt: s.clock().toISOString()});
 
 // Exercise the actual Python collector's normalizer across the wire, including
@@ -128,7 +133,7 @@ test('real normalized bundle persists exact uint64 counters, owner times, aggreg
   const payload = bundle(); s.move(1);
   const result = await s.request('finish', payload);
   assert.equal(result.state, 'succeeded'); assert.equal(result.run.counts.portObservationCount, 26);
-  assert.deepEqual(await s.request('verify', {runId: payload.runId}), {verified: true, observationsVerified: 30, status: 'succeeded', completedAt: s.clock().toISOString(), sourceCommit: SOURCE});
+  assert.deepEqual(await s.request('verify', {runId: payload.runId}), {verified: true, observationsVerified: 30, status: 'succeeded', completedAt: s.clock().toISOString(), sourceCommit: SOURCE, packetCounterCoverage: packetCoverage(26)});
   const port = [...s.db.data].find(([p]) => p.includes('/portObservations/'))[1];
   assert.equal(port.rxBytes, '18446744073709551615'); assert.equal(port.txBytes, '0');
   assert.equal(port.rxPackets, '9007199254740993'); assert.equal(port.rxBroadcastPackets, '0');
@@ -169,7 +174,9 @@ test('legacy port records remain accepted with new packet counters explicitly un
   assert.equal(port.rxBytes, '18446744073709551615');
   for (const key of ['rxPackets', 'txPackets', 'rxBroadcastPackets', 'txBroadcastPackets',
     'rxMulticastPackets', 'txMulticastPackets', 'packetCounterUnit', 'counterObservedAt']) assert.equal(Object.hasOwn(port, key), false);
-  assert.equal((await s.request('verify', {runId: payload.runId})).verified, true);
+  const proof = await s.request('verify', {runId: payload.runId});
+  assert.equal(proof.verified, true);
+  assert.deepEqual(proof.packetCounterCoverage, packetCoverage(26, 0));
 });
 
 test('closed two-source rollout binds each lease, stored record and receipt to the actual collector source', async () => {
@@ -205,7 +212,10 @@ test('partial packet coverage persists valid bytes and real zero without inventi
   const saved = [...s.db.data].find(([p]) => p.includes('/portObservations/'))[1];
   assert.equal(saved.rxBytes, '18446744073709551615'); assert.equal(saved.rxBroadcastPackets, '0');
   assert.equal(saved.txMulticastPackets, null);
-  assert.equal((await s.request('verify', {runId: payload.runId})).verified, true);
+  const proof = await s.request('verify', {runId: payload.runId});
+  assert.equal(proof.verified, true);
+  assert.equal(proof.packetCounterCoverage.fields.txMulticastPackets, 25);
+  assert.equal(proof.packetCounterCoverage.fields.rxBroadcastPackets, 26);
 });
 
 test('rejects raw fields, changed counts, duplicate paths and unbound infrastructure before writes', async () => {
@@ -234,7 +244,7 @@ test('expired or wrong lease cannot persist; fixed collection failure is durable
   await assert.rejects(s.request('finish', {runId: telemetryRunId(NOW), attemptId: OTHER, failure: 'raw upstream credential failure'}), /INVALID_FAILURE_CODE/);
   const result = await s.request('finish', {runId: telemetryRunId(NOW), attemptId: OTHER, failure: 'CONTROLLER_COLLECTION_FAILED'});
   assert.equal(result.state, 'failed'); assert.equal(s.db.data.get(HEALTH).consecutiveFailures, 1);
-  assert.deepEqual(await s.request('verify', {runId: telemetryRunId(NOW)}), {verified: true, observationsVerified: 0, status: 'failed', completedAt: s.clock().toISOString(), sourceCommit: SOURCE});
+  assert.deepEqual(await s.request('verify', {runId: telemetryRunId(NOW)}), {verified: true, observationsVerified: 0, status: 'failed', completedAt: s.clock().toISOString(), sourceCommit: SOURCE, packetCounterCoverage: packetCoverage(0)});
 });
 
 test('readback detects corrupted observation and forged proof path', async () => {
