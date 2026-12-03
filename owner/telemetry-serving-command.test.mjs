@@ -47,9 +47,14 @@ test('new caller is confined even when optional runtime token is omitted', async
     const result = await gate(b, req); assert.equal(result.next, false); assert.equal(result.response.statusCode, 403);
     assert.equal(b.contextFor(req), undefined);
   }
-  for (const changes of [{path: '/v1/command-catalog', method: 'GET'}, {path: '/another-route'}, {method: 'GET'}, {path: '/healthz', method: 'POST'}])
+  for (const changes of [{path: '/v1/command-catalog', method: 'GET'}, {path: '/another-route'}, {method: 'GET'}, {path: '/healthz', method: 'POST'},
+    {path: '/v1/runtime-health', method: 'POST'}, {path: '/v1/runtime-health/extra', method: 'GET'}])
     assert.equal((await gate(b, request('read-policy', changes))).next, false);
-  assert.equal((await gate(b, request('read-policy', {path: '/healthz', method: 'GET'}))).next, true);
+  for (const path of ['/healthz', '/v1/runtime-health']) {
+    const req = request('read-policy', {path, method: 'GET', headers: {}});
+    assert.equal((await gate(b, req)).next, true);
+    assert.equal(b.contextFor(req), undefined);
+  }
 });
 
 test('runtime header cannot replace actual Authorization and mismatched carriers are rejected', async () => {
@@ -136,3 +141,4 @@ test('conflicting correlation is rejected before another operation and owner fai
   const failures = [...db.data.values()].filter(x => x.failureCode);
   assert.equal(failures.length, 1); assert.equal(failures[0].failureCode, 'TELEMETRY_REQUEST_INVALID');
 });
+
