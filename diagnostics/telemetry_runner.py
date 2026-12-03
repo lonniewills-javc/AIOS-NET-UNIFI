@@ -11,6 +11,7 @@ MAX_RUNTIME_SECONDS = 210  # Less than the collector's 240-second fenced lease.
 STATUSES = {"succeeded", "partial", "failed", "unknown", "unavailable", "busy", "replayed"}
 PORT_STATES = {"not-collected", "succeeded", "partial", "unavailable"}
 PORT_FAILURE_CODES = {"SWITCH_IDENTITY_UNVERIFIED", "SWITCH_OFFLINE", "SWITCH_PORT_REQUEST_FAILED", "SWITCH_PORT_RESPONSE_INVALID", "SWITCH_PORT_COUNTERS_UNAVAILABLE"}
+PACKET_FIELDS = ("rxPackets", "txPackets", "rxBroadcastPackets", "txBroadcastPackets", "rxMulticastPackets", "txMulticastPackets")
 COUNT_LIMITS = {"deviceCount": 16, "radioObservationCount": 64, "connectedClientCount": 10000,
                 "statisticsUnavailableCount": 16, "portObservationCount": 26,
                 "onlineDeviceCount": 16, "offlineDeviceCount": 16, "unknownDeviceCount": 16,
@@ -50,6 +51,22 @@ def _safe_result(value):
                 persistence.get("status") not in {"succeeded", "partial", "failed"}):
             raise ValueError("Persistence not verified")
         result["persistence"] = {key: persistence[key] for key in ("verified", "observationsVerified", "status")}
+        if "sourceCommit" in persistence:
+            source = persistence["sourceCommit"]
+            if source is not None and (not isinstance(source, str) or re.fullmatch(r"[a-f0-9]{40}", source) is None):
+                raise ValueError("Persistence source not verified")
+            result["persistence"]["sourceCommit"] = source
+        if "packetCounterCoverage" in persistence:
+            coverage = persistence["packetCounterCoverage"]
+            keys = ("portObservations", "packetUnitObservations", "timestampedObservations", "freshTimestampObservations")
+            if (not isinstance(coverage, dict) or any(type(coverage.get(key)) is not int or not 0 <= coverage[key] <= 26 for key in keys)
+                    or not isinstance(coverage.get("fields"), dict)
+                    or any(type(coverage["fields"].get(key)) is not int or not 0 <= coverage["fields"][key] <= coverage["packetUnitObservations"] for key in PACKET_FIELDS)
+                    or coverage["packetUnitObservations"] > coverage["portObservations"]
+                    or not coverage["freshTimestampObservations"] <= coverage["timestampedObservations"] <= coverage["portObservations"]):
+                raise ValueError("Persistence packet coverage not verified")
+            result["persistence"]["packetCounterCoverage"] = {**{key: coverage[key] for key in keys},
+                "fields": {key: coverage["fields"][key] for key in PACKET_FIELDS}}
     if type(value.get("expiredDocumentsRemoved")) is int and 0 <= value["expiredDocumentsRemoved"] <= 768:
         result["expiredDocumentsRemoved"] = value["expiredDocumentsRemoved"]
     if value.get("retentionCleanup") == "unavailable":
@@ -94,3 +111,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
