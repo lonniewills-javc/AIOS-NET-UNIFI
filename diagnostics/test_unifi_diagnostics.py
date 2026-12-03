@@ -4,6 +4,7 @@ import hashlib
 import json
 import unittest
 import ssl
+from datetime import datetime, timezone
 from unittest.mock import patch
 from urllib.error import HTTPError
 from unifi_diagnostics import (UniFi, main, private_client_inventory, sanitize_stats, project_switch_ports,
@@ -356,9 +357,12 @@ class SwitchPortTests(unittest.TestCase):
 
     def payload(self):
         return {"meta": {"rc": "ok"}, "data": [{"mac": self.MAC, "type": "usw", "model": SWITCH_LEGACY_MODEL,
-                 "state": 1, "uptime": 4000, "name": "PRIVATE_NAME", "ip": "PRIVATE_IP", "password": "PRIVATE_SECRET",
+                 "state": 1, "uptime": 4000, "last_seen": int(datetime.now(timezone.utc).timestamp()),
+                 "name": "PRIVATE_NAME", "ip": "PRIVATE_IP", "password": "PRIVATE_SECRET",
                  "port_table": [{"port_idx": index, "rx_bytes": index * 1000000, "tx_bytes": index * 2000000,
                                  "rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0,
+                                 "rx_packets": 1000, "tx_packets": 2000, "rx_broadcast": 0, "tx_broadcast": 10,
+                                 "rx_multicast": 20, "tx_multicast": 30,
                                  "up": True, "enable": True, "full_duplex": True, "speed": 1000,
                                  "name": "PRIVATE_PORT", "mac_table": [{"name": "PRIVATE_CLIENT"}]}
                                 for index in range(1, 27)]}]}
@@ -376,9 +380,38 @@ class SwitchPortTests(unittest.TestCase):
         self.assertEqual(result["ports"][0]["rxErrors"], "0")
         self.assertEqual(result["ports"][0]["linkSpeedMbps"], 1000)
         self.assertEqual(result["switchUptimeSeconds"], 4000)
+        self.assertEqual(result["ports"][0]["rxPackets"], "1000")
+        self.assertEqual(result["ports"][0]["rxBroadcastPackets"], "0")
+        self.assertEqual(result["ports"][0]["txBroadcastPackets"], "10")
+        self.assertEqual(result["ports"][0]["rxMulticastPackets"], "20")
+        self.assertEqual(result["ports"][0]["txMulticastPackets"], "30")
+        self.assertEqual(datetime.fromisoformat(result["counterObservedAt"]).timestamp(), payload["data"][0]["last_seen"])
         serialized = json.dumps(result)
         for private in (self.MAC, "PRIVATE_", "mac_table", "password", "port_table"):
             self.assertNotIn(private, serialized)
+
+    def test_packet_counters_keep_uint64_precision_and_missing_is_not_zero(self):
+        payload = self.payload()
+        port = payload["data"][0]["port_table"][0]
+        port["rx_packets"] = 2**64 - 1
+        port["tx_broadcast"] = "9007199254740993"
+        del port["rx_multicast"]
+        port["tx_multicast"] = True
+        projected = project_switch_ports(payload)
+        self.assertEqual(projected["state"], "partial")
+        row = projected["ports"][0]
+        self.assertEqual(row["rxPackets"], "18446744073709551615")
+        self.assertEqual(row["txBroadcastPackets"], "9007199254740993")
+        self.assertEqual(row["rxBroadcastPackets"], "0")
+        self.assertIsNone(row["rxMulticastPackets"])
+        self.assertIsNone(row["txMulticastPackets"])
+
+    def test_missing_invalid_or_future_counter_timestamp_is_explicitly_unknown(self):
+        for value in (None, True, -1, float("inf"), "1796300000", 2**64):
+            payload = self.payload(); payload["data"][0]["last_seen"] = value
+            result = project_switch_ports(payload)
+            self.assertIsNone(result["counterObservedAt"])
+            self.assertEqual(result["state"], "partial")
 
     def test_invalid_counter_values_are_unknown_not_coerced_or_rounded(self):
         for value in (None, True, -1, 1.0, 2**64, "01", "+1", "1.0", float("inf"), {}, []):
@@ -456,5 +489,6 @@ class SwitchPortTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
