@@ -72,12 +72,12 @@ export function createTelemetryServiceBoundary({verifyIdToken, subjectPins, now 
   return {gate, contextFor: req => contexts.get(req)};
 }
 
-export function createServingUniFiTelemetryCommand({db, boundary, collectorSourceCommit, sourcePins,
+export function createServingUniFiTelemetryCommand({db, boundary, collectorSourceCommit, previousCollectorSourceCommit = null, sourcePins,
   writeEvidence, payloadHash, timestamp, clock = () => new Date()}) {
   CHECK(boundary && typeof boundary.contextFor === 'function' && typeof writeEvidence === 'function' &&
     typeof payloadHash === 'function' && typeof timestamp === 'function', 'EXISTING_OWNER_DEPENDENCIES_REQUIRED');
   const contexts = new WeakSet();
-  const owner = createUniFiTelemetryOwner({db, collectorSourceCommit, sourcePins, clock,
+  const owner = createUniFiTelemetryOwner({db, collectorSourceCommit, previousCollectorSourceCommit, sourcePins, clock,
     authorize: async (context, scope) => ({allowed: contexts.has(context) && ROLES[context.role]?.has(scope.operation), role: context.role})});
   return async function servingTelemetryCommand(req) {
     const actor = boundary.contextFor(req), command = req.body;
@@ -137,3 +137,4 @@ export function createServingUniFiTelemetryCommand({db, boundary, collectorSourc
     } finally { contexts.delete(actor); }
   };
 }
+
