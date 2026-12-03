@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import re
 
 
@@ -130,8 +131,11 @@ class ServiceBusStore:
         self._identity(run_id, attempt_id)
         if policy.interval_seconds != POLICY["intervalSeconds"]:
             raise TelemetryServiceError("TELEMETRY_SERVICE_POLICY_MISMATCH")
+        source_commit = os.getenv("COLLECTOR_SOURCE_COMMIT")
+        if not isinstance(source_commit, str) or re.fullmatch(r"[a-f0-9]{40}", source_commit) is None:
+            raise TelemetryServiceError("TELEMETRY_SERVICE_SOURCE_PIN_REQUIRED")
         result = self._call("acquire", runId=run_id, attemptId=attempt_id,
-                            scheduledAt=scheduled_at if scheduled_at is not None else now)
+                            scheduledAt=scheduled_at if scheduled_at is not None else now, collectorSourceCommit=source_commit)
         if result.get("state") not in ("acquired", "busy", "replayed"):
             raise TelemetryServiceError("TELEMETRY_SERVICE_RESPONSE_INVALID")
         return result
@@ -174,3 +178,4 @@ class ServiceBusStore:
             raise TelemetryServiceError("TELEMETRY_SERVICE_INVALID_RUN")
         if attempt_id is not None and (not isinstance(attempt_id, str) or ATTEMPT_ID.fullmatch(attempt_id) is None):
             raise TelemetryServiceError("TELEMETRY_SERVICE_INVALID_ATTEMPT")
+
