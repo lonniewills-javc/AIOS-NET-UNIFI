@@ -54,6 +54,11 @@ class Opener:
 
 
 class ServiceStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.source_pin = patch.dict("os.environ", {"COLLECTOR_SOURCE_COMMIT": "a" * 40})
+        self.source_pin.start()
+        self.addCleanup(self.source_pin.stop)
+
     def test_real_normalized_observations_cross_boundary_without_paths_or_raw_client_data(self):
         value = fixture()
         records = path_free_records(value)
@@ -101,7 +106,15 @@ class ServiceStoreTests(unittest.TestCase):
         result = collect_once(CONFIG, ServiceBusStore(CONFIG, send), client, scheduled_at=scheduled.isoformat(), clock=lambda: NOW)
         self.assertEqual(result["runId"], expected_run)
         self.assertEqual(calls[1]["scheduledAt"], scheduled.isoformat(timespec="microseconds").replace("+00:00", "Z"))
+        self.assertEqual(calls[1]["collectorSourceCommit"], "a" * 40)
         self.assertEqual(client.calls, [])
+
+    def test_acquisition_requires_exact_source_pin_before_transport(self):
+        for pin in ("", "main", "a" * 39, "A" * 40):
+            calls = []
+            with patch.dict("os.environ", {"COLLECTOR_SOURCE_COMMIT": pin}), self.assertRaisesRegex(TelemetryServiceError, "SOURCE_PIN_REQUIRED"):
+                ServiceBusStore(CONFIG, lambda r: calls.append(r)).acquire(RUN, ATTEMPT, NOW, POLICY_VALUE)
+            self.assertEqual(calls, [])
 
     def test_unverified_completion_cannot_be_reported_as_persisted(self):
         for result in ({"verified": False}, {"verified": True, "status": "succeeded", "observationsVerified": True},
@@ -155,3 +168,4 @@ class TransportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
