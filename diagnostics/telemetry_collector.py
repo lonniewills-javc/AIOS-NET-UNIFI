@@ -23,7 +23,7 @@ from urllib.request import Request, build_opener
 import uuid
 
 from unifi_diagnostics import (UniFi, NoRedirect, SWITCH_MODEL, MAX_SWITCH_PORTS,
-                               PORT_FAILURE_CODES, PORT_COUNTER_FIELDS, uint64_text, switch_identity)
+                               PORT_FAILURE_CODES, PORT_COUNTER_FIELDS, PORT_PACKET_COUNTER_FIELDS, uint64_text, switch_identity)
 from telemetry_service_store import TelemetryServiceError
 from telemetry_service_transport import create_service_bus_store
 
@@ -261,6 +261,12 @@ def normalize_switch_ports(value, devices, base, policy, now):
     if abs((now - source_at).total_seconds()) > 240 or source_at > base["observedAt"] + timedelta(seconds=5):
         return unavailable()
     uptime = numeric(value.get("switchUptimeSeconds"))
+    try:
+        counter_at = timestamp(value.get("counterObservedAt"))
+        if counter_at > source_at + timedelta(seconds=5):
+            counter_at = None
+    except CollectorError:
+        counter_at = None
     incomplete = state == "partial" or uptime is None or len(rows) != MAX_SWITCH_PORTS
     result, indices = [], set()
     for row in rows:
@@ -275,6 +281,14 @@ def normalize_switch_ports(value, devices, base, policy, now):
         if any(value is None for value in counters.values()):
             flags.append("PORT_COUNTERS_UNAVAILABLE")
             incomplete = True
+        if any(counters[key] is None for key in PORT_PACKET_COUNTER_FIELDS):
+            flags.append("PORT_PACKET_COUNTERS_UNAVAILABLE")
+        if counter_at is None:
+            flags.append("PORT_COUNTER_TIME_UNAVAILABLE")
+            incomplete = True
+        elif (source_at - counter_at).total_seconds() > 240:
+            flags.append("PORT_COUNTERS_STALE")
+            incomplete = True
         if uptime is None:
             flags.append("SWITCH_UPTIME_UNAVAILABLE")
         booleans = {key: row.get(key) if type(row.get(key)) is bool else None for key in ("up", "enabled", "fullDuplex")}
@@ -284,7 +298,8 @@ def normalize_switch_ports(value, devices, base, policy, now):
         observation_id = f"{switch_id}-port-{index}_{base['runId']}"
         record = {**base, "observationId": observation_id, "deviceId": switch_id, "portIdx": index,
                   "sourceSchema": "UNIFI_NETWORK_LEGACY_STAT_DEVICE_V1", "sourceObservedAt": source_at,
-                  "counterUnit": "bytes", "directionBasis": "switch-port", "switchUptimeSeconds": uptime,
+                  "counterUnit": "bytes", "packetCounterUnit": "packets", "counterObservedAt": counter_at,
+                  "directionBasis": "switch-port", "switchUptimeSeconds": uptime,
                   **booleans, "linkSpeedMbps": speed, **counters, "qualityFlags": flags,
                   "sampleIntervalSeconds": policy.interval_seconds,
                   "expiresAt": base["observedAt"] + timedelta(days=policy.raw_retention_days)}
@@ -721,4 +736,5 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 
