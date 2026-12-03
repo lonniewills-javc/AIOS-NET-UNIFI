@@ -20,8 +20,12 @@ SWITCH_LEGACY_MODEL = "US24PRO"
 MAX_SWITCH_PORTS = 26
 PORT_FAILURE_CODES = {"SWITCH_IDENTITY_UNVERIFIED", "SWITCH_OFFLINE", "SWITCH_PORT_REQUEST_FAILED",
                       "SWITCH_PORT_RESPONSE_INVALID", "SWITCH_PORT_COUNTERS_UNAVAILABLE"}
+PORT_PACKET_COUNTER_FIELDS = {"rxPackets": "rx_packets", "txPackets": "tx_packets",
+                              "rxBroadcastPackets": "rx_broadcast", "txBroadcastPackets": "tx_broadcast",
+                              "rxMulticastPackets": "rx_multicast", "txMulticastPackets": "tx_multicast"}
 PORT_COUNTER_FIELDS = {"rxBytes": "rx_bytes", "txBytes": "tx_bytes", "rxErrors": "rx_errors",
-                       "txErrors": "tx_errors", "rxDropped": "rx_dropped", "txDropped": "tx_dropped"}
+                       "txErrors": "tx_errors", "rxDropped": "rx_dropped", "txDropped": "tx_dropped",
+                       **PORT_PACKET_COUNTER_FIELDS}
 
 
 def switch_identity():
@@ -95,10 +99,19 @@ def project_switch_ports(payload):
     if type(uptime) not in (int, float) or not math.isfinite(uptime) or not 0 <= uptime <= 1e15:
         uptime = None
         incomplete = True
+    observed = datetime.now(timezone.utc)
+    last_seen = switch.get("last_seen")
+    counter_observed = None
+    if type(last_seen) in (int, float) and math.isfinite(last_seen) and 0 < last_seen <= observed.timestamp() + 5:
+        try:
+            counter_observed = datetime.fromtimestamp(last_seen, timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            pass
+    incomplete |= counter_observed is None
     incomplete |= len(result) != MAX_SWITCH_PORTS
     return {"state": "partial" if incomplete else "succeeded",
             "failureCode": "SWITCH_PORT_COUNTERS_UNAVAILABLE" if incomplete else None,
-            "deviceId": switch_id, "observedAt": datetime.now(timezone.utc).isoformat(),
+            "deviceId": switch_id, "observedAt": observed.isoformat(), "counterObservedAt": counter_observed,
             "switchUptimeSeconds": uptime, "ports": sorted(result, key=lambda row: row["portIdx"])}
 
 class NoRedirect(HTTPRedirectHandler):
@@ -367,5 +380,6 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
 
