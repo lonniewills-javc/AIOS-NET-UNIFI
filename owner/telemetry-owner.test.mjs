@@ -45,9 +45,9 @@ class Database {
   }
   batch() { const deletions = []; return {delete: ref => deletions.push(ref.path), commit: async () => {for (const path of deletions) this.data.delete(path);}}; }
 }
-function setup() {
+function setup(options = {}) {
   const db = new Database(); let time = new Date(NOW);
-  const owner = createUniFiTelemetryOwner({db, collectorSourceCommit: SOURCE, clock: () => new Date(time),
+  const owner = createUniFiTelemetryOwner({db, collectorSourceCommit: SOURCE, ...options, clock: () => new Date(time),
     sourcePins: {sourceSiteSha256: createHash('sha256').update('source-site-test').digest('hex'), switchDeviceId: '00000000-0000-4000-8000-000000000002'},
     authorize: async context => context?.verified === true ? {allowed: true, role: context.role} : {allowed: false}});
   const request = (operation, fields = {}, role = 'collector') => owner({...SCOPE, operation, ...fields}, {verified: true, role});
@@ -71,6 +71,7 @@ source=fixture.switch_snapshot()
 source['siteId']='source-site-test'
 source['observedAt']=now.isoformat()
 source['switchPortCounters']['observedAt']=now.isoformat()
+source['switchPortCounters']['counterObservedAt']=now.isoformat()
 for device in source['devices']:
     device['statistics']['lastHeartbeatAt']=now.isoformat()
 config=Config('controller-main','javc-main','source-site-test','javc-unifi-diagnostics')
@@ -127,9 +128,13 @@ test('real normalized bundle persists exact uint64 counters, owner times, aggreg
   const payload = bundle(); s.move(1);
   const result = await s.request('finish', payload);
   assert.equal(result.state, 'succeeded'); assert.equal(result.run.counts.portObservationCount, 26);
-  assert.deepEqual(await s.request('verify', {runId: payload.runId}), {verified: true, observationsVerified: 30, status: 'succeeded', completedAt: s.clock().toISOString()});
+  assert.deepEqual(await s.request('verify', {runId: payload.runId}), {verified: true, observationsVerified: 30, status: 'succeeded', completedAt: s.clock().toISOString(), sourceCommit: SOURCE});
   const port = [...s.db.data].find(([p]) => p.includes('/portObservations/'))[1];
   assert.equal(port.rxBytes, '18446744073709551615'); assert.equal(port.txBytes, '0');
+  assert.equal(port.rxPackets, '9007199254740993'); assert.equal(port.rxBroadcastPackets, '0');
+  assert.equal(port.txBroadcastPackets, '10'); assert.equal(port.rxMulticastPackets, '20');
+  assert.equal(port.txMulticastPackets, '30'); assert.equal(port.packetCounterUnit, 'packets');
+  assert.equal(port.counterObservedAt.getTime(), NOW.getTime());
   assert.equal(port.ingestedAt.getTime(), s.clock().getTime());
   const aggregates = [...s.db.data].filter(([p]) => p.includes('Aggregates/'));
   assert.equal(aggregates.length, 8); assert.ok(aggregates.every(([, r]) => r.sampleCount === 1));
@@ -152,6 +157,57 @@ test('second cadence increments aggregates once and an old attempt cannot finish
   assert.equal(hourly.length, 4); assert.ok(hourly.every(([, r]) => r.sampleCount === 2));
 });
 
+test('legacy port records remain accepted with new packet counters explicitly unknown', async () => {
+  const s = setup(); await s.request('ensure-policy'); await acquire(s);
+  const payload = bundle();
+  for (const {kind, data} of payload.records) if (kind === 'portObservation') {
+    for (const key of ['rxPackets', 'txPackets', 'rxBroadcastPackets', 'txBroadcastPackets',
+      'rxMulticastPackets', 'txMulticastPackets', 'packetCounterUnit', 'counterObservedAt']) delete data[key];
+  }
+  await s.request('finish', payload);
+  const port = [...s.db.data].find(([p]) => p.includes('/portObservations/'))[1];
+  assert.equal(port.rxBytes, '18446744073709551615');
+  for (const key of ['rxPackets', 'txPackets', 'rxBroadcastPackets', 'txBroadcastPackets',
+    'rxMulticastPackets', 'txMulticastPackets', 'packetCounterUnit', 'counterObservedAt']) assert.equal(Object.hasOwn(port, key), false);
+  assert.equal((await s.request('verify', {runId: payload.runId})).verified, true);
+});
+
+test('closed two-source rollout binds each lease, stored record and receipt to the actual collector source', async () => {
+  const next = 'b'.repeat(40), s = setup({collectorSourceCommit: next, previousCollectorSourceCommit: SOURCE});
+  await s.request('ensure-policy');
+  for (const pin of ['c'.repeat(40), null, 'main']) await assert.rejects(s.request('acquire', {
+    runId: telemetryRunId(s.clock()), attemptId: ATTEMPT, scheduledAt: s.clock().toISOString(), collectorSourceCommit: pin}), /TELEMETRY_SOURCE_MISMATCH/);
+  await acquire(s); const old = bundle(); await s.request('finish', old);
+  assert.equal((await s.request('verify', {runId: old.runId})).sourceCommit, SOURCE);
+  await assert.rejects(s.request('schedule-receipt', {receipt: {schemaVersion:1,collectorId:SCOPE.collectorId,
+    scheduleId:'javc-unifi-telemetry',state:'ENABLED',enabled:true,intervalSeconds:1800,cron:'*/30 * * * *',timeZone:'UTC',
+    verifiedAt:s.clock().toISOString(),sourceCommit:next,deploymentSourceCommit:'d'.repeat(40),verification:'recurring-observed',
+    lastVerifiedScheduledRunId:old.runId,lastVerifiedScheduledAt:s.clock().toISOString()}}, 'release'), /SCHEDULE_RECEIPT_PERSISTENCE_PROOF_REQUIRED/);
+  s.move(1800);
+  await s.request('acquire', {runId:telemetryRunId(s.clock()),attemptId:ATTEMPT,scheduledAt:s.clock().toISOString(),collectorSourceCommit:next});
+  const current = bundle(s.clock());
+  await assert.rejects(s.request('finish', current), /TELEMETRY_SOURCE_LEASE_MISMATCH/);
+  for (const entry of current.records) entry.data.collectorSourceCommit = next;
+  await s.request('finish', current);
+  assert.equal((await s.request('verify', {runId:current.runId})).sourceCommit, next);
+  assert.equal(s.db.data.get(HEALTH).sourceCommit, next);
+  for (const previousCollectorSourceCommit of [next, 'main', [], 'A'.repeat(40)])
+    assert.throws(()=>setup({collectorSourceCommit:next,previousCollectorSourceCommit}), /PREVIOUS_COLLECTOR_SOURCE_INVALID/);
+});
+
+test('partial packet coverage persists valid bytes and real zero without inventing missing counts', async () => {
+  const s = setup(); await s.request('ensure-policy'); await acquire(s);
+  const payload = bundle(), row = payload.records.find(r => r.kind === 'portObservation').data;
+  row.txMulticastPackets = null; row.qualityFlags.push('PORT_COUNTERS_UNAVAILABLE', 'PORT_PACKET_COUNTERS_UNAVAILABLE');
+  payload.counts.portCountersState = 'partial'; payload.counts.portCountersFailureCode = 'SWITCH_PORT_COUNTERS_UNAVAILABLE';
+  Object.assign(payload.records.find(r => r.kind === 'report').data, payload.counts);
+  await s.request('finish', payload);
+  const saved = [...s.db.data].find(([p]) => p.includes('/portObservations/'))[1];
+  assert.equal(saved.rxBytes, '18446744073709551615'); assert.equal(saved.rxBroadcastPackets, '0');
+  assert.equal(saved.txMulticastPackets, null);
+  assert.equal((await s.request('verify', {runId: payload.runId})).verified, true);
+});
+
 test('rejects raw fields, changed counts, duplicate paths and unbound infrastructure before writes', async () => {
   const s = setup(); await s.request('ensure-policy'); await acquire(s);
   const original = bundle(), size = s.db.data.size;
@@ -161,6 +217,10 @@ test('rejects raw fields, changed counts, duplicate paths and unbound infrastruc
     b => {b.counts.deviceCount++;},
     b => {b.records.push(copy(b.records[0]));},
     b => {b.records.find(r => r.kind === 'portObservation').data.rxBytes = 18446744073709551615;},
+    b => {b.records.find(r => r.kind === 'portObservation').data.rxBroadcastPackets = 9007199254740992;},
+    b => {b.records.find(r => r.kind === 'portObservation').data.txMulticastPackets = '-1';},
+    b => {b.records.find(r => r.kind === 'portObservation').data.packetCounterUnit = 'bytes';},
+    b => {b.records.find(r => r.kind === 'portObservation').data.counterObservedAt = new Date(NOW.getTime() + 6000).toISOString();},
     b => {b.records.find(r => r.kind === 'radio').data.apId = 'other-device';},
     b => {b.records[0].data.collectorSourceCommit = 'b'.repeat(40);},
     b => {b.records.find(r => r.kind === 'site').data.sourceSiteId = 'other-site';},
@@ -174,7 +234,7 @@ test('expired or wrong lease cannot persist; fixed collection failure is durable
   await assert.rejects(s.request('finish', {runId: telemetryRunId(NOW), attemptId: OTHER, failure: 'raw upstream credential failure'}), /INVALID_FAILURE_CODE/);
   const result = await s.request('finish', {runId: telemetryRunId(NOW), attemptId: OTHER, failure: 'CONTROLLER_COLLECTION_FAILED'});
   assert.equal(result.state, 'failed'); assert.equal(s.db.data.get(HEALTH).consecutiveFailures, 1);
-  assert.deepEqual(await s.request('verify', {runId: telemetryRunId(NOW)}), {verified: true, observationsVerified: 0, status: 'failed', completedAt: s.clock().toISOString()});
+  assert.deepEqual(await s.request('verify', {runId: telemetryRunId(NOW)}), {verified: true, observationsVerified: 0, status: 'failed', completedAt: s.clock().toISOString(), sourceCommit: SOURCE});
 });
 
 test('readback detects corrupted observation and forged proof path', async () => {
@@ -209,3 +269,4 @@ test('receipt is release-only, fixed30minute, and enabled receipt needs verified
   delete paused.lastVerifiedScheduledAt; delete paused.lastVerifiedScheduledRunId;
   assert.equal((await s.request('schedule-receipt', {receipt: paused}, 'release')).enabled, false);
 });
+
