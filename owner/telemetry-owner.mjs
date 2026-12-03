@@ -31,13 +31,16 @@ const STATES = new Set(['ONLINE', 'OFFLINE', 'PENDING_ADOPTION', 'UPDATING', 'GE
   'ADOPTING', 'DELETING', 'CONNECTION_INTERRUPTED', 'ISOLATED', 'U5G_INCORRECT_TOPOLOGY', 'UNKNOWN']);
 const BANDS = new Set([0.9, 2.4, 5, 6, 60]);
 const COUNTERS = ['rxBytes', 'txBytes', 'rxErrors', 'txErrors', 'rxDropped', 'txDropped'];
+const PACKET_COUNTERS = ['rxPackets', 'txPackets', 'rxBroadcastPackets', 'txBroadcastPackets',
+  'rxMulticastPackets', 'txMulticastPackets'];
 const PORT_ERRORS = new Set(['SWITCH_IDENTITY_UNVERIFIED', 'SWITCH_OFFLINE', 'SWITCH_PORT_REQUEST_FAILED',
   'SWITCH_PORT_RESPONSE_INVALID', 'SWITCH_PORT_COUNTERS_UNAVAILABLE']);
 const FLAGS = new Set(['STATISTICS_UNAVAILABLE', 'DETAILS_UNAVAILABLE', 'STATE_UNAVAILABLE',
   'UPLINK_INTERFACE_NOT_IDENTIFIED', 'RADIO_IDENTITY_AMBIGUOUS', 'RADIO_SCHEMA_UNAVAILABLE',
   'RADIO_FREQUENCY_UNAVAILABLE', 'UTILIZATION_NOT_AVAILABLE', 'INTERFERENCE_NOT_AVAILABLE',
   'NOISE_NOT_AVAILABLE', 'CLIENT_COUNT_NOT_COLLECTED', 'RETRY_RATE_NOT_REPORTED',
-  'PORT_COUNTERS_UNAVAILABLE', 'SWITCH_UPTIME_UNAVAILABLE', 'PORT_LINK_STATE_UNAVAILABLE']);
+  'PORT_COUNTERS_UNAVAILABLE', 'SWITCH_UPTIME_UNAVAILABLE', 'PORT_LINK_STATE_UNAVAILABLE',
+  'PORT_PACKET_COUNTERS_UNAVAILABLE', 'PORT_COUNTER_TIME_UNAVAILABLE', 'PORT_COUNTERS_STALE']);
 const COMMON = ['projectId', 'domain', 'controllerId', 'siteId', 'sourceSystem', 'sourceVersion',
   'sourceSchema', 'schemaVersion', 'collectorVersion', 'collectorSourceCommit', 'collectorId',
   'runId', 'observedAt', 'sourceObservedAt', 'ingestedAt', 'createdAt', 'updatedAt'];
@@ -55,8 +58,8 @@ const FIELDS = {
   radioObservation: [...RADIO, 'observationId', 'retryRatePct', 'channelUtilizationPct',
     'interferenceUtilizationPct', 'noiseFloorDbm', 'clientCount', 'metricSemantics', 'qualityFlags',
     'sampleIntervalSeconds', 'expiresAt'],
-  portObservation: ['observationId', 'deviceId', 'portIdx', 'counterUnit', 'directionBasis',
-    'switchUptimeSeconds', 'up', 'enabled', 'fullDuplex', 'linkSpeedMbps', ...COUNTERS,
+  portObservation: ['observationId', 'deviceId', 'portIdx', 'counterUnit', 'packetCounterUnit', 'counterObservedAt', 'directionBasis',
+    'switchUptimeSeconds', 'up', 'enabled', 'fullDuplex', 'linkSpeedMbps', ...COUNTERS, ...PACKET_COUNTERS,
     'qualityFlags', 'sampleIntervalSeconds', 'expiresAt'],
   site: ['sourceSiteId', 'status', 'lastInventorySyncAt'],
   report: ['reportId', 'partial', ...COUNT_FIELDS, 'coverage', 'intrusionMonitoring'],
@@ -139,7 +142,9 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
   for (const entry of request.records) {
     exactKeys(entry, ['kind', 'data'], ['kind', 'data']);
     check(Object.hasOwn(FIELDS, entry.kind)); const input = entry.data;
-    exactKeys(input, [...COMMON, ...FIELDS[entry.kind]], [...COMMON, ...FIELDS[entry.kind]]);
+    const permitted = [...COMMON, ...FIELDS[entry.kind]];
+    const optionalPortFields = ['packetCounterUnit', 'counterObservedAt', ...PACKET_COUNTERS];
+    exactKeys(input, permitted, entry.kind === 'portObservation' ? permitted.filter(key => !optionalPortFields.includes(key)) : permitted);
     for (const key of ['projectId', 'controllerId', 'siteId', 'collectorId', 'schemaVersion']) check(input[key] === TELEMETRY_SCOPE[key], 'TELEMETRY_SCOPE_MISMATCH');
     check(input.domain === 'aiosNet' && input.sourceSystem === 'UNIFI_NETWORK' && input.runId === request.runId &&
       input.collectorVersion === '0.1.0' && input.collectorSourceCommit === collectorSourceCommit, 'TELEMETRY_SOURCE_MISMATCH');
@@ -202,6 +207,26 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
       for (const key of ['up', 'enabled', 'fullDuplex']) { check(input[key] === null || typeof input[key] === 'boolean'); record[key] = input[key]; }
       check(input.up === true || input.linkSpeedMbps === null);
       for (const key of COUNTERS) record[key] = uint64(input[key]);
+      // Older collectors remain readable during the controlled source rollout.
+      // An omitted packet family is unknown, never an observed zero.
+      const packetFamilyPresent = PACKET_COUNTERS.some(key => Object.hasOwn(input, key));
+      check(!packetFamilyPresent || input.packetCounterUnit === 'packets');
+      check(input.packetCounterUnit === undefined || input.packetCounterUnit === 'packets');
+      if (packetFamilyPresent || input.packetCounterUnit !== undefined || input.counterObservedAt !== undefined) {
+        record.packetCounterUnit = input.packetCounterUnit ?? null;
+        for (const key of PACKET_COUNTERS) record[key] = uint64(input[key] === undefined ? null : input[key]);
+        record.counterObservedAt = input.counterObservedAt === undefined || input.counterObservedAt === null ? null : date(input.counterObservedAt);
+        check(record.counterObservedAt === null || record.counterObservedAt <= new Date(sourceObservedAt.getTime() + 5000), 'SOURCE_TIME_OUT_OF_RANGE');
+        if (record.packetCounterUnit === 'packets') {
+          const packetFlags = flags(input.qualityFlags);
+          if (PACKET_COUNTERS.some(key => record[key] === null))
+            check(request.counts.portCountersState === 'partial' && packetFlags.includes('PORT_PACKET_COUNTERS_UNAVAILABLE'));
+          if (record.counterObservedAt === null)
+            check(request.counts.portCountersState === 'partial' && packetFlags.includes('PORT_COUNTER_TIME_UNAVAILABLE'));
+          else if (sourceObservedAt.getTime() - record.counterObservedAt.getTime() > LEASE_MS)
+            check(request.counts.portCountersState === 'partial' && packetFlags.includes('PORT_COUNTERS_STALE'));
+        }
+      }
       path = `${SITE}/portObservations/${input.observationId}`;
     } else if (entry.kind === 'site') {
       check(createHash('sha256').update(reference(input.sourceSiteId)).digest('hex') === sourcePins.sourceSiteSha256, 'SOURCE_SITE_MISMATCH');
@@ -306,9 +331,13 @@ function mergeAggregate(existing, contribution) {
  * infer authority from an HTTP body, asserted email, or this module's scope.
  */
 export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date(), collectorSourceCommit,
-  sourcePins = TELEMETRY_SOURCE_PINS}) {
+  previousCollectorSourceCommit = null, sourcePins = TELEMETRY_SOURCE_PINS}) {
   check(db && typeof db.doc === 'function' && typeof db.runTransaction === 'function' && typeof authorize === 'function', 'OWNER_DEPENDENCIES_REQUIRED');
   check(typeof collectorSourceCommit === 'string' && COMMIT.test(collectorSourceCommit), 'COLLECTOR_SOURCE_REQUIRED');
+  check(previousCollectorSourceCommit === null || typeof previousCollectorSourceCommit === 'string' &&
+    COMMIT.test(previousCollectorSourceCommit) && previousCollectorSourceCommit !== collectorSourceCommit, 'PREVIOUS_COLLECTOR_SOURCE_INVALID');
+  const acceptedSourceCommits = new Set([collectorSourceCommit, previousCollectorSourceCommit].filter(Boolean));
+  const sourceCommit = value => { check(typeof value === 'string' && acceptedSourceCommits.has(value), 'TELEMETRY_SOURCE_MISMATCH'); return value; };
   check(plain(sourcePins) && /^[a-f0-9]{64}$/.test(sourcePins.sourceSiteSha256) &&
     typeof sourcePins.switchDeviceId === 'string' && REFERENCE.test(sourcePins.switchDeviceId), 'SOURCE_PINS_REQUIRED');
   const transaction = fn => db.runTransaction(fn, {maxAttempts: 3});
@@ -318,15 +347,35 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
     check(run && ['succeeded', 'partial', 'failed'].includes(run.status), 'PERSISTENCE_NOT_VERIFIED');
     check(run.collectorId === TELEMETRY_SCOPE.collectorId && run.runId === runId && run.proofVersion === 'TELEMETRY_OWNER_V1', 'PERSISTENCE_NOT_VERIFIED');
     check(Array.isArray(run.observationProofs) && run.observationProofs.length <= MAX_DEVICES * (MAX_RADIOS + 1) + MAX_PORTS, 'PERSISTENCE_NOT_VERIFIED');
+    let verifiedSource = typeof run.sourceCommit === 'string' && COMMIT.test(run.sourceCommit) ? run.sourceCommit : null;
+    const packetCounterCoverage = {portObservations: 0, packetUnitObservations: 0,
+      timestampedObservations: 0, freshTimestampObservations: 0,
+      fields: Object.fromEntries(PACKET_COUNTERS.map(key => [key, 0]))};
     for (const proof of run.observationProofs) {
       check(plain(proof) && Object.keys(proof).length === 2 && typeof proof.path === 'string' &&
         [`${SITE}/observations`, `${SITE}/radioObservations`, `${SITE}/portObservations`].includes(proof.path.slice(0, proof.path.lastIndexOf('/'))) &&
         proof.path.endsWith('_' + runId) && /^[a-f0-9]{64}$/.test(proof.sha256), 'PERSISTENCE_NOT_VERIFIED');
       const record = snapshot(await db.doc(proof.path).get());
       check(record && record.runId === runId && digest(record) === proof.sha256, 'PERSISTENCE_NOT_VERIFIED');
+      check(typeof record.collectorSourceCommit === 'string' && COMMIT.test(record.collectorSourceCommit), 'PERSISTENCE_NOT_VERIFIED');
+      if (verifiedSource === null) verifiedSource = record.collectorSourceCommit;
+      check(record.collectorSourceCommit === verifiedSource, 'PERSISTENCE_NOT_VERIFIED');
+      if (proof.path.startsWith(`${SITE}/portObservations/`)) {
+        packetCounterCoverage.portObservations++;
+        if (record.packetCounterUnit === 'packets') {
+          packetCounterCoverage.packetUnitObservations++;
+          for (const key of PACKET_COUNTERS)
+            if (uint64(record[key] ?? null) !== null) packetCounterCoverage.fields[key]++;
+        }
+        if (record.counterObservedAt !== undefined && record.counterObservedAt !== null) {
+          const age = date(record.sourceObservedAt) - date(record.counterObservedAt);
+          packetCounterCoverage.timestampedObservations++;
+          if (age >= -5000 && age <= LEASE_MS) packetCounterCoverage.freshTimestampObservations++;
+        }
+      }
     }
     return {verified: true, observationsVerified: run.observationProofs.length, status: run.status,
-      completedAt: date(run.completedAt)};
+      completedAt: date(run.completedAt), sourceCommit: verifiedSource, packetCounterCoverage};
   }
   async function ensurePolicy() {
     const created = await transaction(async tx => {
@@ -343,6 +392,7 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
     check(Math.abs(now - scheduled) <= policy.intervalSeconds * 2000, 'SCHEDULE_TIME_OUT_OF_RANGE');
     check(request.runId === telemetryRunId(scheduled), 'RUN_SLOT_MISMATCH');
     check(UUID.test(request.attemptId), 'INVALID_ATTEMPT_ID');
+    const selectedSource = sourceCommit(request.collectorSourceCommit === undefined ? previousCollectorSourceCommit ?? collectorSourceCommit : request.collectorSourceCommit);
     const runRef = runReference(db, request.runId), healthRef = db.doc(HEALTH);
     return transaction(async tx => {
       const [run, health] = (await Promise.all([tx.get(runRef), tx.get(healthRef)])).map(snapshot);
@@ -351,11 +401,11 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
       if (health?.leaseExpiresAt && date(health.leaseExpiresAt) > current) return {state: 'busy'};
       const leaseExpiresAt = new Date(current.getTime() + LEASE_MS);
       tx.set(runRef, {runId: request.runId, collectorId: TELEMETRY_SCOPE.collectorId, attemptId: request.attemptId,
-        scheduledAt: scheduled, startedAt: current, status: 'running', leaseExpiresAt,
+        scheduledAt: scheduled, startedAt: current, status: 'running', leaseExpiresAt, sourceCommit: selectedSource,
         requestedEndpointGroups: ['inventory', 'device-statistics', 'radio-statistics', 'aggregate-client-count', 'core-switch-port-counters'],
         expiresAt: addDays(current, policy.runRetentionDays)});
       tx.set(healthRef, {collectorId: TELEMETRY_SCOPE.collectorId, status: 'collecting', version: '0.1.0',
-        sourceCommit: collectorSourceCommit, intervalSeconds: policy.intervalSeconds, lastHeartbeatAt: current,
+        sourceCommit: selectedSource, intervalSeconds: policy.intervalSeconds, lastHeartbeatAt: current,
         attemptId: request.attemptId, runId: request.runId, leaseExpiresAt}, {merge: true});
       return {state: 'acquired'};
     });
@@ -365,7 +415,8 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
     const failure = request.failure ?? null;
     check(failure === null || failure === 'CONTROLLER_COLLECTION_FAILED', 'INVALID_FAILURE_CODE');
     check(failure === null ? !Object.hasOwn(request, 'failure') : !['records', 'counts', 'partial', 'observedAt'].some(k => Object.hasOwn(request, k)));
-    const bundle = failure ? null : normalizedBundle(request, policy, date(clock()), collectorSourceCommit, sourcePins);
+    const selectedSource = failure ? null : sourceCommit(request.records?.[0]?.data?.collectorSourceCommit);
+    const bundle = failure ? null : normalizedBundle(request, policy, date(clock()), selectedSource, sourcePins);
     const semanticRecord = ({path, data}) => ({path, data: Object.fromEntries(Object.entries(data)
       .filter(([key]) => !['ingestedAt', 'createdAt', 'updatedAt', 'expiresAt'].includes(key)))});
     const finishPayloadSha256 = digest({runId: request.runId, attemptId: request.attemptId, failure,
@@ -381,6 +432,8 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
       check(run?.collectorId === TELEMETRY_SCOPE.collectorId && run.runId === request.runId &&
         run.status === 'running' && run.attemptId === request.attemptId && health?.attemptId === request.attemptId &&
         health?.runId === request.runId && date(health.leaseExpiresAt) > now && date(run.leaseExpiresAt) > now, 'COLLECTION_LEASE_LOST');
+      const leaseSource = sourceCommit(run.sourceCommit ?? health.sourceCommit);
+      check(failure || selectedSource === leaseSource, 'TELEMETRY_SOURCE_LEASE_MISMATCH');
       const inventory = bundle?.inventory ?? [];
       const previous = new Map(await Promise.all([...inventory, ...contributions].map(async ({path}) => [path, snapshot(await tx.get(db.doc(path)))])));
       let count = 0;
@@ -390,11 +443,11 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
       }
       for (const {path, data} of contributions) { tx.set(db.doc(path), mergeAggregate(previous.get(path), data)); count++; }
       const status = failure ? 'failed' : bundle.partial ? 'partial' : 'succeeded';
-      const completion = {status, completedAt: now, observedAt: bundle?.observedAt ?? null, documentsWritten: count,
+      const completion = {status, completedAt: now, observedAt: bundle?.observedAt ?? null, documentsWritten: count, sourceCommit: leaseSource,
         errors: failure ? [failure] : [], counts: bundle?.counts ?? {}, proofVersion: 'TELEMETRY_OWNER_V1', finishPayloadSha256,
         observationProofs: (bundle?.immutable ?? []).map(({path, data}) => ({path, sha256: digest(data)}))};
       tx.set(runRef, {...completion, leaseExpiresAt: now}, {merge: true});
-      tx.set(healthRef, {status, lastHeartbeatAt: now, leaseExpiresAt: now,
+      tx.set(healthRef, {status, sourceCommit: leaseSource, lastHeartbeatAt: now, leaseExpiresAt: now,
         lastSuccessfulRunAt: failure ? health.lastSuccessfulRunAt ?? null : now,
         lastSuccessfulRunId: failure ? health.lastSuccessfulRunId ?? null : request.runId,
         consecutiveFailures: failure ? (health.consecutiveFailures ?? 0) + 1 : 0, lastErrorCode: failure}, {merge: true});
@@ -425,7 +478,7 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
     exactKeys(input, allowed, allowed.slice(0, 12));
     check(input.schemaVersion === 1 && input.collectorId === TELEMETRY_SCOPE.collectorId && input.scheduleId === 'javc-unifi-telemetry' &&
       ['ENABLED', 'PAUSED'].includes(input.state) && input.enabled === (input.state === 'ENABLED') && input.intervalSeconds === 1800 &&
-      input.cron === '*/30 * * * *' && input.timeZone === 'UTC' && input.sourceCommit === collectorSourceCommit && COMMIT.test(input.deploymentSourceCommit), 'SCHEDULE_RECEIPT_SCOPE_INVALID');
+      input.cron === '*/30 * * * *' && input.timeZone === 'UTC' && acceptedSourceCommits.has(input.sourceCommit) && COMMIT.test(input.deploymentSourceCommit), 'SCHEDULE_RECEIPT_SCOPE_INVALID');
     check(Math.abs(now - date(input.verifiedAt)) <= 120_000, 'SCHEDULE_RECEIPT_PROOF_NOT_RECENT');
     const receipt = {...input, verifiedAt: now};
     if (input.nextScheduledAt !== undefined) receipt.nextScheduledAt = date(input.nextScheduledAt);
@@ -434,7 +487,7 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
       const completed = date(input.lastVerifiedScheduledAt);
       check(completed <= now && now - completed <= 600_000, 'SCHEDULE_RECEIPT_PROOF_NOT_RECENT');
       const proof = await verify(input.lastVerifiedScheduledRunId);
-      check(['succeeded', 'partial'].includes(proof.status), 'SCHEDULE_RECEIPT_PERSISTENCE_PROOF_REQUIRED');
+      check(['succeeded', 'partial'].includes(proof.status) && proof.sourceCommit === input.sourceCommit, 'SCHEDULE_RECEIPT_PERSISTENCE_PROOF_REQUIRED');
       const run = snapshot(await runReference(db, input.lastVerifiedScheduledRunId).get());
       check(date(run.completedAt).getTime() === completed.getTime(), 'SCHEDULE_RECEIPT_PERSISTENCE_PROOF_REQUIRED');
       receipt.lastVerifiedScheduledAt = completed;
@@ -451,7 +504,7 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
   }
   return async function telemetryOwner(request, callerContext) {
     check(plain(request) && TELEMETRY_OPERATIONS.includes(request.operation));
-    const operationFields = {acquire: ['runId', 'attemptId', 'scheduledAt'], finish: ['runId', 'attemptId', 'observedAt', 'records', 'counts', 'partial', 'failure'],
+    const operationFields = {acquire: ['runId', 'attemptId', 'scheduledAt', 'collectorSourceCommit'], finish: ['runId', 'attemptId', 'observedAt', 'records', 'counts', 'partial', 'failure'],
       verify: ['runId'], 'schedule-receipt': ['receipt']}[request.operation] ?? [];
     exactKeys(request, [...Object.keys(TELEMETRY_SCOPE), 'operation', ...operationFields], [...Object.keys(TELEMETRY_SCOPE), 'operation']);
     for (const [key, value] of Object.entries(TELEMETRY_SCOPE)) check(request[key] === value, 'TELEMETRY_SCOPE_MISMATCH');
@@ -473,3 +526,4 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
     return wire(result);
   };
 }
+
