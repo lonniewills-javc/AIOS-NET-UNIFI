@@ -348,6 +348,9 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
     check(run.collectorId === TELEMETRY_SCOPE.collectorId && run.runId === runId && run.proofVersion === 'TELEMETRY_OWNER_V1', 'PERSISTENCE_NOT_VERIFIED');
     check(Array.isArray(run.observationProofs) && run.observationProofs.length <= MAX_DEVICES * (MAX_RADIOS + 1) + MAX_PORTS, 'PERSISTENCE_NOT_VERIFIED');
     let verifiedSource = typeof run.sourceCommit === 'string' && COMMIT.test(run.sourceCommit) ? run.sourceCommit : null;
+    const packetCounterCoverage = {portObservations: 0, packetUnitObservations: 0,
+      timestampedObservations: 0, freshTimestampObservations: 0,
+      fields: Object.fromEntries(PACKET_COUNTERS.map(key => [key, 0]))};
     for (const proof of run.observationProofs) {
       check(plain(proof) && Object.keys(proof).length === 2 && typeof proof.path === 'string' &&
         [`${SITE}/observations`, `${SITE}/radioObservations`, `${SITE}/portObservations`].includes(proof.path.slice(0, proof.path.lastIndexOf('/'))) &&
@@ -357,9 +360,22 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
       check(typeof record.collectorSourceCommit === 'string' && COMMIT.test(record.collectorSourceCommit), 'PERSISTENCE_NOT_VERIFIED');
       if (verifiedSource === null) verifiedSource = record.collectorSourceCommit;
       check(record.collectorSourceCommit === verifiedSource, 'PERSISTENCE_NOT_VERIFIED');
+      if (proof.path.startsWith(`${SITE}/portObservations/`)) {
+        packetCounterCoverage.portObservations++;
+        if (record.packetCounterUnit === 'packets') {
+          packetCounterCoverage.packetUnitObservations++;
+          for (const key of PACKET_COUNTERS)
+            if (uint64(record[key] ?? null) !== null) packetCounterCoverage.fields[key]++;
+        }
+        if (record.counterObservedAt !== undefined && record.counterObservedAt !== null) {
+          const age = date(record.sourceObservedAt) - date(record.counterObservedAt);
+          packetCounterCoverage.timestampedObservations++;
+          if (age >= -5000 && age <= LEASE_MS) packetCounterCoverage.freshTimestampObservations++;
+        }
+      }
     }
     return {verified: true, observationsVerified: run.observationProofs.length, status: run.status,
-      completedAt: date(run.completedAt), sourceCommit: verifiedSource};
+      completedAt: date(run.completedAt), sourceCommit: verifiedSource, packetCounterCoverage};
   }
   async function ensurePolicy() {
     const created = await transaction(async tx => {
