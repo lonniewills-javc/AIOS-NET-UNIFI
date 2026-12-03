@@ -48,10 +48,12 @@ def switch_snapshot():
                              "features": ["switching"], "state": "ONLINE", "interfaces": {"ports": []},
                              "statistics": {"uptimeSec": 3600, "cpuUtilizationPct": 4, "memoryUtilizationPct": 50}})
     value["switchPortCounters"] = {"state": "succeeded", "failureCode": None, "deviceId": SWITCH_DEVICE_ID,
-        "observedAt": NOW.isoformat(), "switchUptimeSeconds": 3600,
+        "observedAt": NOW.isoformat(), "counterObservedAt": NOW.isoformat(), "switchUptimeSeconds": 3600,
         "ports": [{"portIdx": index, "up": True, "enabled": True, "fullDuplex": True, "linkSpeedMbps": 1000,
                    "rxBytes": "18446744073709551615", "txBytes": "0", "rxErrors": "0", "txErrors": "0",
-                   "rxDropped": "0", "txDropped": "0", "rawSecret": "DO_NOT_PERSIST"} for index in range(1, 27)]}
+                   "rxDropped": "0", "txDropped": "0", "rxPackets": "9007199254740993", "txPackets": "2000",
+                   "rxBroadcastPackets": "0", "txBroadcastPackets": "10", "rxMulticastPackets": "20", "txMulticastPackets": "30",
+                   "rawSecret": "DO_NOT_PERSIST"} for index in range(1, 27)]}
     return value
 
 
@@ -477,6 +479,11 @@ class SwitchPortPersistenceTests(unittest.TestCase):
         self.assertEqual(row["rxBytes"], "18446744073709551615")
         self.assertEqual(row["txBytes"], "0")
         self.assertEqual(row["counterUnit"], "bytes")
+        self.assertEqual(row["packetCounterUnit"], "packets")
+        self.assertEqual(row["rxPackets"], "9007199254740993")
+        self.assertEqual(row["rxBroadcastPackets"], "0")
+        self.assertEqual(row["txMulticastPackets"], "30")
+        self.assertEqual(row["counterObservedAt"], NOW)
         self.assertEqual(row["directionBasis"], "switch-port")
         self.assertEqual(row["switchUptimeSeconds"], 3600)
         self.assertEqual(row["sourceObservedAt"], NOW)
@@ -484,6 +491,34 @@ class SwitchPortPersistenceTests(unittest.TestCase):
         self.assertNotIn("DO_NOT_PERSIST", json.dumps(result, default=str))
         no_ports = copy.deepcopy(value); no_ports.pop("switchPortCounters")
         self.assertEqual(aggregate_updates(result, POLICY), aggregate_updates(bundle(no_ports), POLICY))
+
+    def test_missing_packet_counts_preserve_bytes_and_do_not_become_zero(self):
+        value = switch_snapshot()
+        del value["switchPortCounters"]["ports"][0]["rxBroadcastPackets"]
+        value["switchPortCounters"]["ports"][0]["txMulticastPackets"] = -1
+        result = bundle(value)
+        row = next(row for _, row in result["immutable"] if row.get("portIdx") == 1)
+        self.assertEqual(result["counts"]["portCountersState"], "partial")
+        self.assertEqual(row["rxBytes"], "18446744073709551615")
+        self.assertIsNone(row["rxBroadcastPackets"])
+        self.assertIsNone(row["txMulticastPackets"])
+        self.assertEqual(row["rxMulticastPackets"], "20")
+        self.assertIn("PORT_PACKET_COUNTERS_UNAVAILABLE", row["qualityFlags"])
+
+    def test_counter_timestamp_retains_staleness_and_missing_timestamp_is_not_fetch_time(self):
+        for observed, flag in [(None, "PORT_COUNTER_TIME_UNAVAILABLE"),
+                               ((NOW + timedelta(seconds=6)).isoformat(), "PORT_COUNTER_TIME_UNAVAILABLE"),
+                               ((NOW - timedelta(seconds=241)).isoformat(), "PORT_COUNTERS_STALE")]:
+            value = switch_snapshot(); value["switchPortCounters"]["counterObservedAt"] = observed
+            result = bundle(value)
+            row = next(row for _, row in result["immutable"] if row.get("portIdx") == 1)
+            self.assertEqual(row["sourceObservedAt"], NOW)
+            self.assertIn(flag, row["qualityFlags"])
+            self.assertEqual(result["counts"]["portCountersState"], "partial")
+            if flag == "PORT_COUNTER_TIME_UNAVAILABLE":
+                self.assertIsNone(row["counterObservedAt"])
+            else:
+                self.assertEqual(row["counterObservedAt"], NOW - timedelta(seconds=241))
 
     def test_optional_invalid_port_data_keeps_core_evidence_and_explicit_failure(self):
         for change in (lambda v: v["switchPortCounters"].update(deviceId="wrong"),
@@ -552,4 +587,5 @@ class SwitchPortPersistenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 
