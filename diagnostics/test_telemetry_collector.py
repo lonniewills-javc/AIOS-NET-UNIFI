@@ -439,6 +439,63 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(opener.return_value.open.call_args.args[0].full_url, "https://api.ui.com/v1/hosts")
             self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 20)
 
+    def test_fixed_settings_gets_capture_independent_times_and_project_only_counts(self):
+        client = BoundedUniFi("https://example.com/proxy/network/integration/v1", "test")
+        ips = {"meta":{"rc":"ok"}, "data":[{"key":"ips", "ips_mode":"ids",
+               "enabled_categories":["c1","c2"], "enabled_networks":["hidden-id"], "privateKey":"never-output"}]}
+        profiles = [{"name":"Private profile", "enabled":True, "categories":["FAMILY","ADVERTISEMENT"],
+                     "network_ids":["hidden-id"]},
+                    {"enabled":True, "categories":["ADVERTISEMENT"], "network_ids":["hidden-id","other"]},
+                    {"enabled":False, "privateKey":"never-output"}]
+        with patch.object(client, "_get_json", side_effect=[ips, profiles]) as get, patch(
+                "telemetry_collector.utcnow", side_effect=[NOW,NOW+timedelta(seconds=1)]):
+            value = client.gateway_settings()
+        self.assertEqual([c.args[0] for c in get.call_args_list],
+            ["https://example.com/proxy/network/api/s/default/get/setting/ips",
+             "https://example.com/proxy/network/v2/api/site/default/content-filtering"])
+        self.assertEqual(value, {"intrusion":{"observedAt":NOW.isoformat(), "mode":"ids", "enabledCategoryCount":2,
+                             "networkCount":1}, "filtering":{"observedAt":(NOW+timedelta(seconds=1)).isoformat(),
+                             "familyNetworkCount":1, "advertisementNetworkCount":2}})
+        for invalid in ({"meta":{"rc":"error"},"data":[]}, {"data":None}, {"offset":1,"data":[]}, {"totalCount":2,"data":[]}, [{"enabled":True,"categories":None}],
+                        [{"enabled":True,"categories":["Family"],"network_ids":[]}]):
+            with patch.object(client, "_get_json", side_effect=[ips,invalid]):
+                self.assertEqual(set(client.gateway_settings()), {"intrusion"})
+        with patch.object(client, "_get_json", side_effect=[TimeoutError("sensitive"),{"data":profiles}]):
+            self.assertEqual(set(client.gateway_settings()), {"filtering"})
+        client.requests_left = 0
+        self.assertEqual(client.gateway_settings(), {})
+
+    def test_policy_reads_require_hash_matched_site_and_default_internal_reference(self):
+        for internal, expected in (("default",1), ("other",0), (None,0)):
+            _, store, client = setup()
+            client.pages = lambda _: [{"id": CONFIG.source_site_id, "internalReference": internal}]
+            calls = []
+            client.gateway_settings = lambda: calls.append(1) or {}
+            config = Config(CONFIG.controller_id, CONFIG.site_id, None, CONFIG.collector_id,
+                            hashlib.sha256(CONFIG.source_site_id.encode()).hexdigest())
+            self.assertEqual(collect_once(config,store,client,clock=lambda:NOW)["status"],"succeeded")
+            self.assertEqual(len(calls),expected)
+        with patch.dict(os.environ, {"UNIFI_API_KEY":"fake","UNIFI_API_BASE":"https://example.com/integration/v1"}, clear=True):
+            client=ConfiguredUniFi()
+            with patch.object(client,"_client") as transport:
+                self.assertEqual(client.gateway_settings(),{})
+                transport.assert_not_called()
+
+    def test_policy_observations_require_one_online_gateway_and_fresh_dates(self):
+        value = snapshot()
+        value["devices"][0].update(model="UXG Fiber", features=["gateway"])
+        value["protectionSettings"] = {"intrusion":{"mode":"ids","enabledCategoryCount":1,"networkCount":1,
+                "observedAt":(NOW-timedelta(seconds=301)).isoformat()},
+            "filtering":{"familyNetworkCount":1,"advertisementNetworkCount":0,"observedAt":NOW.isoformat(),"raw":"private"}}
+        def projected():
+            return [d["protectionSettings"] for _,d in bundle(value)["immutable"] if "protectionSettings" in d]
+        self.assertEqual(projected(),[{"filtering":{"familyNetworkCount":1,"advertisementNetworkCount":0,"observedAt":NOW}}])
+        value["devices"][0]["state"] = "OFFLINE"
+        self.assertEqual(projected(),[])
+        value["devices"][0]["state"] = "ONLINE"
+        value["devices"].append({**value["devices"][0],"id":"another-gateway"})
+        self.assertEqual(projected(),[])
+
     def test_wrong_console_fingerprint_never_constructs_an_integration_client(self):
         environment = {"UNIFI_API_KEY": "synthetic-only", "UNIFI_CONSOLE_ID_SHA256": "a" * 64}
         with patch.dict(os.environ, environment, clear=True), patch("telemetry_collector.build_opener") as opener, patch("telemetry_collector.BoundedUniFi") as client_type:
