@@ -405,6 +405,7 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
     check(run.collectorId === TELEMETRY_SCOPE.collectorId && run.runId === runId && run.proofVersion === 'TELEMETRY_OWNER_V1', 'PERSISTENCE_NOT_VERIFIED');
     check(Array.isArray(run.observationProofs) && run.observationProofs.length <= MAX_DEVICES * (MAX_RADIOS + 1) + MAX_PORTS, 'PERSISTENCE_NOT_VERIFIED');
     let verifiedSource = typeof run.sourceCommit === 'string' && COMMIT.test(run.sourceCommit) ? run.sourceCommit : null;
+    const dashboardCoverage = {managedUplinks:0, sourceTimedPorts:0, intrusionSettings:0, filterSettings:0};
     const packetCounterCoverage = {portObservations: 0, packetUnitObservations: 0,
       timestampedObservations: 0, freshTimestampObservations: 0,
       fields: Object.fromEntries(PACKET_COUNTERS.map(key => [key, 0]))};
@@ -417,6 +418,14 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
       check(typeof record.collectorSourceCommit === 'string' && COMMIT.test(record.collectorSourceCommit), 'PERSISTENCE_NOT_VERIFIED');
       if (verifiedSource === null) verifiedSource = record.collectorSourceCommit;
       check(record.collectorSourceCommit === verifiedSource, 'PERSISTENCE_NOT_VERIFIED');
+      if (proof.path.startsWith(`${SITE}/observations/`)) {
+        if (record.reportedUplink) {
+          dashboardCoverage.managedUplinks++;
+          if (record.reportedUplink.portObservedAt) dashboardCoverage.sourceTimedPorts++;
+        }
+        if (record.protectionSettings?.intrusion) dashboardCoverage.intrusionSettings++;
+        if (record.protectionSettings?.filtering) dashboardCoverage.filterSettings++;
+      }
       if (proof.path.startsWith(`${SITE}/portObservations/`)) {
         packetCounterCoverage.portObservations++;
         if (record.packetCounterUnit === 'packets') {
@@ -432,7 +441,8 @@ export function createUniFiTelemetryOwner({db, authorize, clock = () => new Date
       }
     }
     return {verified: true, observationsVerified: run.observationProofs.length, status: run.status,
-      completedAt: date(run.completedAt), sourceCommit: verifiedSource, packetCounterCoverage};
+      completedAt: date(run.completedAt), sourceCommit: verifiedSource, packetCounterCoverage,
+      ...(Object.values(dashboardCoverage).some(count => count > 0) ? {dashboardCoverage} : {})};
   }
   async function ensurePolicy() {
     const created = await transaction(async tx => {
