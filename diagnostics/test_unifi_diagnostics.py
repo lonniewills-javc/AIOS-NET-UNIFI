@@ -406,6 +406,43 @@ class SwitchPortTests(unittest.TestCase):
         self.assertIsNone(row["rxMulticastPackets"])
         self.assertIsNone(row["txMulticastPackets"])
 
+    def test_managed_parent_and_ports_require_two_matching_private_sources(self):
+        client = UniFi("https://example.com/integration/v1", "test")
+        ap_mac = "02:00:00:00:00:02"
+        nodes = [{"id": "ap", "state": "ONLINE", "macAddress": ap_mac},
+                 {"id": SWITCH_DEVICE_ID, "state": "ONLINE", "macAddress": self.MAC,
+                  "features": ["switching"], "model": SWITCH_MODEL}]
+
+        def collect(parent=SWITCH_DEVICE_ID, change=None, private=True):
+            payload = self.payload()
+            legacy = {"mac": ap_mac, "state": 1, "last_seen": payload["data"][0]["last_seen"],
+                      "uplink": {"type": "wire", "uplink_mac": self.MAC, "port_idx": 1, "uplink_remote_port": 19}}
+            payload["data"].append(legacy)
+            if change:
+                change(payload, legacy)
+            details = {"id": "ap", "interfaces": {}, "uplink": {"deviceId": parent, "unsafeValue": "do-not-store"}}
+            with patch.object(client, "pages", side_effect=[nodes, []]), patch.object(client, "get", side_effect=[
+                details, DEVICE_STATISTICS, {"id": SWITCH_DEVICE_ID, "interfaces": {}}, DEVICE_STATISTICS
+            ]), patch.object(client, "_get_json", return_value=payload):
+                result = client.snapshot("site", include_switch_ports=private)
+            self.assertNotIn(ap_mac, json.dumps(result))
+            self.assertNotIn("do-not-store", json.dumps(result))
+            return result["devices"][0].get("reportedUplink")
+
+        link = collect()
+        self.assertEqual({k:v for k,v in link.items() if k != "portObservedAt"},
+                         {"deviceId": SWITCH_DEVICE_ID, "childPort": 1, "parentPort": 19})
+        self.assertIsNotNone(datetime.fromisoformat(link["portObservedAt"]).tzinfo)
+        self.assertIsNone(collect(private=False))
+        for unknown in ("ap", "unmanaged"):
+            self.assertIsNone(collect(parent=unknown))
+        for change in (lambda p, row: row["uplink"].update(uplink_mac=ap_mac),
+                       lambda p, row: p["data"].append(row.copy()),
+                       lambda p, row: row.update(last_seen=1),
+                       lambda p, row: row.update(state=True),
+                       lambda p, row: row["uplink"].update(type="wireless")):
+            self.assertEqual(collect(change=change), {"deviceId": SWITCH_DEVICE_ID})
+
     def test_missing_invalid_or_future_counter_timestamp_is_explicitly_unknown(self):
         for value in (None, True, -1, float("inf"), "1796300000", 2**64):
             payload = self.payload(); payload["data"][0]["last_seen"] = value

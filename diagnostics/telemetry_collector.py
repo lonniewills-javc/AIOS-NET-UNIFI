@@ -140,6 +140,88 @@ class Policy:
         return cls(*result)
 
 
+def _strings(value, limit):
+    if (not isinstance(value, list) or len(value) > limit or
+            any(not isinstance(item, str) or not 0 < len(item) <= 128 for item in value) or
+            len(set(value)) != len(value)):
+        raise ValueError("Unsupported controller list")
+    return set(value)
+
+
+def _ids_settings(payload):
+    if (not isinstance(payload, dict) or
+            ("meta" in payload and (not isinstance(payload["meta"], dict) or payload["meta"].get("rc") != "ok")) or
+            not isinstance(payload.get("data"), list) or len(payload["data"]) != 1):
+        raise ValueError("Unsupported detection settings response")
+    row = payload["data"][0]
+    if not isinstance(row, dict) or row.get("key") != "ips" or row.get("ips_mode") not in ("ids", "ips", "disabled"):
+        raise ValueError("Unsupported detection settings")
+    return {"mode": row["ips_mode"], "enabledCategoryCount": len(_strings(row.get("enabled_categories"), 256)),
+            "networkCount": len(_strings(row.get("enabled_networks"), 256))}
+
+
+def _filter_settings(payload):
+    if isinstance(payload, dict):
+        if "meta" in payload and (not isinstance(payload["meta"], dict) or payload["meta"].get("rc") != "ok"):
+            raise ValueError("Filtering source error")
+        rows = payload.get("data")
+        if "offset" in payload and (type(payload["offset"]) is not int or payload["offset"] != 0):
+            raise ValueError("Incomplete filtering list")
+        if "totalCount" in payload and (not isinstance(rows, list) or type(payload["totalCount"]) is not int or
+                                        payload["totalCount"] != len(rows)):
+            raise ValueError("Incomplete filtering list")
+    else:
+        rows = payload
+    if not isinstance(rows, list) or len(rows) > 128:
+        raise ValueError("Unsupported filtering response")
+    family, ads = set(), set()
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("enabled")) is not bool:
+            raise ValueError("Unsupported filtering profile")
+        if not row["enabled"]:
+            continue
+        categories = {value.casefold() for value in _strings(row.get("categories"), 256)}
+        if not {"family", "advertisement"} & categories:
+            continue
+        networks = _strings(row.get("network_ids"), 256)
+        if not networks:
+            raise ValueError("Filter network scopes unavailable")
+        if "family" in categories:
+            family.update(networks)
+        if "advertisement" in categories:
+            ads.update(networks)
+    if max(len(family), len(ads)) > 256:
+        raise ValueError("Unexpected filter scope count")
+    return {"familyNetworkCount": len(family), "advertisementNetworkCount": len(ads)}
+
+
+PROTECTION_FIELDS = {"intrusion": ("enabledCategoryCount", "networkCount"),
+                     "filtering": ("familyNetworkCount", "advertisementNetworkCount")}
+
+
+def _verified_settings(settings, now, observed):
+    result = {}
+    if not isinstance(settings, dict):
+        return result
+    for key, fields in PROTECTION_FIELDS.items():
+        value = settings.get(key)
+        if not isinstance(value, dict) or any(type(value.get(k)) is not int or not 0 <= value[k] <= 256 for k in fields):
+            continue
+        data = {k: value[k] for k in fields}
+        if key == "intrusion":
+            if value.get("mode") not in ("ids", "ips", "disabled"):
+                continue
+            data["mode"] = value["mode"]
+        try:
+            stamp = timestamp(value.get("observedAt"))
+        except CollectorError:
+            continue
+        if (timedelta(seconds=-5) <= now - stamp <= timedelta(seconds=240) and
+                abs((observed - stamp).total_seconds()) <= 240):
+            result[key] = {**data, "observedAt": stamp}
+    return result
+
+
 class BoundedUniFi(UniFi):
     """Use the existing TLS/GET-only adapter with a deadline and request budget."""
     def __init__(self, *args, **kwargs):
@@ -162,6 +244,19 @@ class BoundedUniFi(UniFi):
                     raise
             time.sleep(1)
         raise CollectorError("CONTROLLER_UNAVAILABLE")
+
+    def gateway_settings(self):
+        """Only the caller with a matched console, site and default internal reference uses these fixed GETs."""
+        base = self.base.removesuffix("/integration/v1")
+        result = {}
+        for key, path, project in (("intrusion", "/api/s/default/get/setting/ips", _ids_settings),
+                                   ("filtering", "/v2/api/site/default/content-filtering", _filter_settings)):
+            try:
+                value = project(self._get_json(base + path))
+                result[key] = {**value, "observedAt": utcnow().isoformat()}
+            except (HTTPError, URLError, TimeoutError, ValueError):
+                continue
+        return result
 
     def pages(self, path):
         for index, row in enumerate(super().pages(path)):
@@ -207,6 +302,10 @@ class ConfiguredUniFi:
 
     def pages(self, path):
         return self._client().pages(path)
+
+    def gateway_settings(self):
+        # Explicit-URL installations need a separately verified console binding.
+        return self._client().gateway_settings() if self.base is None and self.console_sha256 else {}
 
     def snapshot(self, site_id, **kwargs):
         return self._client().snapshot(site_id, **kwargs)
@@ -317,8 +416,12 @@ def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now)
     devices = snapshot.get("devices")
     if not isinstance(devices, list) or len(devices) > MAX_DEVICES:
         raise CollectorError("INVALID_DEVICE_INVENTORY")
-    if len({reference(row.get("id")) for row in devices if isinstance(row, dict)}) != len(devices):
+    device_ids = {reference(row.get("id")) for row in devices if isinstance(row, dict)}
+    if len(device_ids) != len(devices):
         raise CollectorError("INVALID_DEVICE_INVENTORY")
+    online_ids = {row["id"] for row in devices if row.get("state") == "ONLINE"}
+    gateways = [row["id"] for row in devices if row.get("model") == "UXG Fiber"]
+    settings = _verified_settings(snapshot.get("protectionSettings"), now, observed)
     site_path = f"{DOMAIN}/sites/{config.site_id}"
     base = {"projectId": "AIOS-NET-UNIFI", "domain": "aiosNet", "controllerId": config.controller_id,
             "siteId": config.site_id, "sourceSystem": "UNIFI_NETWORK", "sourceVersion": source_version,
@@ -356,6 +459,22 @@ def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now)
                        "qualityFlags": flags + ["UPLINK_INTERFACE_NOT_IDENTIFIED"],
                        "sampleIntervalSeconds": policy.interval_seconds,
                        "expiresAt": observed + timedelta(days=policy.raw_retention_days)}
+        link = row.get("reportedUplink")
+        if (state == "ONLINE" and isinstance(link, dict) and isinstance(link.get("deviceId"), str) and
+                link["deviceId"] in online_ids and link["deviceId"] != device_id):
+            normalized = {"deviceId": link["deviceId"]}
+            try:
+                port_time = timestamp(link.get("portObservedAt"))
+                if timedelta(seconds=-5) <= observed - port_time <= timedelta(seconds=240):
+                    for field in ("childPort", "parentPort"):
+                        if type(link.get(field)) is int and 1 <= link[field] <= 256:
+                            normalized[field] = link[field]
+                            normalized["portObservedAt"] = port_time
+            except CollectorError:
+                pass
+            observation["reportedUplink"] = normalized
+        if gateways == [device_id] and state == "ONLINE" and settings:
+            observation["protectionSettings"] = settings
         try:
             heartbeat = timestamp(stats.get("lastHeartbeatAt"))
             if heartbeat <= now + timedelta(seconds=5):
@@ -421,6 +540,8 @@ def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now)
     report = {**base, "reportId": f"{config.collector_id}-latest", "partial": partial, **counts,
               "coverage": "controller-reported adopted infrastructure and aggregate connected-client count",
               "intrusionMonitoring": "not provided by this collector"}
+    if any("protectionSettings" in data for data in device_observations):
+        report["intrusionMonitoring"] = "site configuration only; intrusion events not collected"
     inventory.extend([(f"{site_path}", {**base, "siteId": config.site_id, "sourceSiteId": config.source_site_id,
                                         "status": "partial" if partial else "observed", "lastInventorySyncAt": observed}),
                       (f"{DOMAIN}/reports/{config.collector_id}-latest", report)])
@@ -633,12 +754,14 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
             result["persistence"] = store.verify_completion(run_id)
         return result
     try:
+        bound_default_site = False
         if config.source_site_id is None:
-            matches = [row["id"] for row in client.pages("/sites") if isinstance(row, dict) and isinstance(row.get("id"), str)
+            matches = [row for row in client.pages("/sites") if isinstance(row, dict) and isinstance(row.get("id"), str)
                        and hashlib.sha256(row["id"].encode()).hexdigest() == config.source_site_sha256]
             if len(matches) != 1:
                 raise CollectorError("CONFIGURED_SOURCE_SITE_NOT_FOUND")
-            config = replace(config, source_site_id=reference(matches[0]))
+            config = replace(config, source_site_id=reference(matches[0]["id"]))
+            bound_default_site = matches[0].get("internalReference") == "default"
         source_version = None
         try:
             info = client.get("/info")
@@ -646,6 +769,8 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
         except (HTTPError, URLError, TimeoutError, ValueError):
             pass
         snapshot = client.snapshot(config.source_site_id, include_clients=False, inventory_only=False, include_switch_ports=True)
+        if bound_default_site and snapshot.get("siteId") == config.source_site_id:
+            snapshot["protectionSettings"] = client.gateway_settings()
         bundle = normalize_snapshot(snapshot, config, policy, run_id=run_id, source_version=source_version, now=clock())
     except (HTTPError, URLError, TimeoutError, ValueError, CollectorError):
         result = store.finish(run_id, attempt_id, clock(), policy, failure="CONTROLLER_COLLECTION_FAILED")
