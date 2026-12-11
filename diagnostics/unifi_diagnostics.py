@@ -7,6 +7,7 @@ import os
 import re
 import ssl
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPSHandler, HTTPRedirectHandler
@@ -114,6 +115,46 @@ def project_switch_ports(payload):
             "deviceId": switch_id, "observedAt": observed.isoformat(), "counterObservedAt": counter_observed,
             "switchUptimeSeconds": uptime, "ports": sorted(result, key=lambda row: row["portIdx"])}
 
+def _normalized_mac(value):
+    if isinstance(value, str) and re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", value):
+        return value.lower()
+    return None
+
+
+def _add_uplink_ports(devices, controller_macs, rows, now):
+    """Only attach port numbers when both APIs identify the same managed parent."""
+    by_mac = {}
+    for row in rows:
+        mac = _normalized_mac(row.get("mac"))
+        if mac:
+            by_mac[mac] = None if mac in by_mac else row
+    counts = Counter(controller_macs.values())
+    for device in devices:
+        link = device.get("reportedUplink")
+        if not link:
+            continue
+        mac = controller_macs.get(device["id"])
+        parent_mac = controller_macs.get(link["deviceId"])
+        if counts[mac] != 1 or counts[parent_mac] != 1:
+            continue
+        row = by_mac.get(mac)
+        parent = by_mac.get(parent_mac)
+        if any(not entry or type(entry.get("state")) is not int or entry["state"] != 1 for entry in (row, parent)):
+            continue
+        last_seen = row.get("last_seen")
+        if any(type(time) not in (int, float) or not 0 <= now - time <= 240
+               for time in (last_seen, parent.get("last_seen"))):
+            continue
+        uplink = row.get("uplink")
+        if not isinstance(uplink, dict) or uplink.get("type") != "wire" or _normalized_mac(uplink.get("uplink_mac")) != parent_mac:
+            continue
+        for target, key in (("childPort", "port_idx"), ("parentPort", "uplink_remote_port")):
+            index = uplink.get(key)
+            if type(index) is int and 1 <= index <= 256:
+                link[target] = index
+                link["portObservedAt"] = datetime.fromtimestamp(last_seen, timezone.utc).isoformat()
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -149,7 +190,7 @@ class UniFi:
                 raise ValueError("API response exceeds size limit")
             return json.loads(raw)
 
-    def switch_port_snapshot(self, devices):
+    def switch_port_snapshot(self, devices, controller_macs=None):
         # This one fixed sibling endpoint uses the same controller, TLS, key,
         # response bound and GET-only transport. No caller-selected paths.
         switch_id, _ = switch_identity()
@@ -163,7 +204,10 @@ class UniFi:
             return switch_port_unavailable("SWITCH_OFFLINE")
         try:
             payload = self._get_json(self.base[:-len("/integration/v1")] + "/api/s/default/stat/device")
-            return project_switch_ports(payload)
+            projected = project_switch_ports(payload)
+            if controller_macs and projected["state"] in {"partial", "succeeded"}:
+                _add_uplink_ports(devices, controller_macs, payload["data"], datetime.now(timezone.utc).timestamp())
+            return projected
         except (HTTPError, URLError, TimeoutError, ValueError):
             return switch_port_unavailable("SWITCH_PORT_REQUEST_FAILED")
 
@@ -199,6 +243,8 @@ class UniFi:
     def snapshot(self, site_id, include_clients=False, inventory_only=False, include_switch_ports=False):
         site = "/sites/" + quote(site_id, safe="")
         devices = []
+        # Matching identifiers exist only during the private managed-infrastructure projection.
+        controller_macs = {}
         for node in self.pages(site + "/devices"):
             item = {k: node[k] for k in ("id", "name", "model", "state", "firmwareVersion", "features") if k in node}
             if not inventory_only:
@@ -208,6 +254,12 @@ class UniFi:
                     if not isinstance(details, dict) or not isinstance(details.get("interfaces"), dict):
                         raise ValueError("Unexpected device details response")
                     item["interfaces"] = sanitize_stats(details["interfaces"])
+                    parent = details.get("uplink")
+                    if include_switch_ports and details.get("id") == node["id"] and isinstance(parent, dict) and valid_reference(parent.get("deviceId")):
+                        item["reportedUplink"] = {"deviceId": parent["deviceId"]}
+                    mac = _normalized_mac(node.get("macAddress"))
+                    if mac and include_switch_ports:
+                        controller_macs[node["id"]] = mac
                 except HTTPError as exc:
                     item["detailsError"] = "HTTP " + str(exc.code)
                 except (URLError, TimeoutError, ValueError):
@@ -226,6 +278,12 @@ class UniFi:
         clients = []
         client_error = None
         devices_by_id = {device["id"]: device for device in devices}
+        for device in devices:
+            link = device.get("reportedUplink")
+            if link:
+                parent = devices_by_id.get(link["deviceId"])
+                if not parent or parent is device or parent.get("state") != "ONLINE" or device.get("state") != "ONLINE":
+                    del device["reportedUplink"]
         try:
             count = 0
             for row in self.pages(site + "/clients"):
@@ -238,7 +296,7 @@ class UniFi:
             client_error = "HTTP " + str(exc.code)
         except (URLError, TimeoutError, ValueError):
             client_error = "Unavailable or incomplete client inventory"
-        switch_ports = self.switch_port_snapshot(devices) if include_switch_ports and not inventory_only else None
+        switch_ports = self.switch_port_snapshot(devices, controller_macs) if include_switch_ports and not inventory_only else None
         result = {"observedAt": datetime.now(timezone.utc).isoformat(), "siteId": site_id,
                   "devices": devices, "connectedClientCount": client_count,
                   "partial": client_count is None or any("statisticsError" in d or "detailsError" in d for d in devices)}
