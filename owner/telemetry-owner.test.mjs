@@ -62,7 +62,7 @@ const acquire = (s, attemptId = ATTEMPT) => s.request('acquire', {runId: telemet
 
 // Exercise the actual Python collector's normalizer across the wire, including
 // the privacy filtering, 64-bit counters, radio identifiers and all field names.
-function bundle(now = NOW) {
+function bundle(now = NOW, withLink = false) {
   const diagnostics = process.env.TELEMETRY_DIAGNOSTICS_DIR || fileURLToPath(new URL('../diagnostics', import.meta.url));
   const python = String.raw`
 import json, os, sys
@@ -73,6 +73,9 @@ import test_telemetry_collector as fixture
 from telemetry_collector import Config, Policy, normalize_snapshot
 now=datetime.fromisoformat(sys.argv[2].replace('Z','+00:00'))
 source=fixture.switch_snapshot()
+if sys.argv[5] == 'true':
+    source['devices'][0]['reportedUplink']={'deviceId':fixture.SWITCH_DEVICE_ID, 'childPort':1, 'parentPort':19,
+        'portObservedAt':now.isoformat(), 'rawField':'never projected'}
 source['siteId']='source-site-test'
 source['observedAt']=now.isoformat()
 source['switchPortCounters']['observedAt']=now.isoformat()
@@ -97,7 +100,7 @@ for group in ['immutable','inventory']:
         records.append({'kind':kind,'data':data})
 print(json.dumps({'runId':sys.argv[3],'attemptId':'00000000-0000-4000-8000-000000000001','observedAt':value['observedAt'],'partial':value['partial'],'counts':value['counts'],'records':records},default=lambda v:v.isoformat()))
 `;
-  const result = spawnSync('python3', ['-c', python, diagnostics, now.toISOString(), telemetryRunId(now), SOURCE], {encoding: 'utf8'});
+  const result = spawnSync('python3', ['-c', python, diagnostics, now.toISOString(), telemetryRunId(now), SOURCE, String(withLink)], {encoding: 'utf8'});
   assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout);
 }
 
@@ -235,6 +238,29 @@ test('rejects raw fields, changed counts, duplicate paths and unbound infrastruc
     b => {b.records[0].data.collectorSourceCommit = 'b'.repeat(40);},
     b => {b.records.find(r => r.kind === 'site').data.sourceSiteId = 'other-site';},
   ]) { const payload = copy(original); mutate(payload); await assert.rejects(s.request('finish', payload)); assert.equal(s.db.data.size, size); }
+});
+
+test('managed uplink is optional, scoped and source-timed from Python through canonical readback', async () => {
+  const s = setup(); await s.request('ensure-policy'); await acquire(s);
+  const payload = bundle(NOW, true);
+  const linkOf = value => value.records.find(row => row.data.reportedUplink)?.data;
+  const expected = {deviceId:'00000000-0000-4000-8000-000000000002', childPort:1, parentPort:19};
+  const {portObservedAt,...link} = linkOf(payload).reportedUplink;
+  assert.deepEqual(link, expected);
+  assert.equal(Date.parse(portObservedAt), NOW.getTime());
+  assert.equal(bundle().records.some(row => row.data.reportedUplink),false);
+  const size = s.db.data.size;
+  for (const corrupt of [r => {r.reportedUplink.deviceId=r.deviceId;},
+    r => {r.reportedUplink.deviceId='not-in-this-inventory';}, r => {r.reportedUplink.rawMac='private';},
+    r => {r.reportedUplink.parentPort=257;},r => {r.reportedUplink.childPort=true;},
+    r => {delete r.reportedUplink.portObservedAt;},r => {r.reportedUplink.portObservedAt='2000-01-01T00:00:00Z';}]) {
+    const bad=copy(payload); corrupt(linkOf(bad));
+    await assert.rejects(s.request('finish',bad)); assert.equal(s.db.data.size,size);
+  }
+  await s.request('finish',payload);
+  const written=[...s.db.data.values()].find(row=>row.reportedUplink).reportedUplink;
+  assert.deepEqual(written,{...expected,portObservedAt:NOW});
+  assert.equal((await s.request('verify',{runId:payload.runId})).verified,true);
 });
 
 test('expired or wrong lease cannot persist; fixed collection failure is durable and replayable', async () => {
