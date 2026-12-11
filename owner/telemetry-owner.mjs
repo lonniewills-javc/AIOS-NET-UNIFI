@@ -126,6 +126,32 @@ export function telemetryRunId(scheduledAt) {
   const slot = Math.floor(date(scheduledAt).getTime() / 1000 / 1800);
   return 'UNIFI-' + createHash('sha256').update(`${TELEMETRY_SCOPE.collectorId}:${TELEMETRY_SCOPE.controllerId}:${TELEMETRY_SCOPE.siteId}:${slot}`).digest('hex').slice(0, 32);
 }
+function protectionSettings(value, observedAt, now) {
+  const fields = {intrusion:['enabledCategoryCount','networkCount'], filtering:['familyNetworkCount','advertisementNetworkCount']};
+  exactKeys(value, Object.keys(fields));
+  check(Object.keys(value).length > 0, 'EMPTY_PROTECTION_SETTINGS');
+  const result = {};
+  for (const [section, counts] of Object.entries(fields)) {
+    if (!Object.hasOwn(value, section)) continue;
+    const row = value[section];
+    const keys = ['observedAt', ...counts, ...(section === 'intrusion' ? ['mode'] : [])];
+    exactKeys(row, keys, keys);
+    const time = date(row.observedAt);
+    check(time <= new Date(now.getTime() + 5000) && now - time <= LEASE_MS &&
+      Math.abs(observedAt - time) <= LEASE_MS, 'SOURCE_TIME_OUT_OF_RANGE');
+    const projected = {observedAt:time};
+    for (const key of counts) {
+      check(Number.isInteger(row[key]) && row[key] >= 0 && row[key] <= 256, 'INVALID_PROTECTION_COUNT');
+      projected[key] = row[key];
+    }
+    if (section === 'intrusion') {
+      check(['ids','ips','disabled'].includes(row.mode), 'INVALID_PROTECTION_MODE');
+      projected.mode = row.mode;
+    }
+    result[section] = projected;
+  }
+  return result;
+}
 function runReference(db, runId) { check(typeof runId === 'string' && RUN.test(runId), 'INVALID_RUN_ID'); return db.doc(`${TELEMETRY_DOMAIN}/collectionRuns/${runId}`); }
 
 function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePins) {
@@ -143,7 +169,9 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
     exactKeys(entry, ['kind', 'data'], ['kind', 'data']);
     check(Object.hasOwn(FIELDS, entry.kind)); const input = entry.data;
     const permitted = [...COMMON, ...FIELDS[entry.kind]];
-    if (entry.kind === 'deviceObservation' && Object.hasOwn(input, 'reportedUplink')) permitted.push('reportedUplink');
+    if (entry.kind === 'deviceObservation' && plain(input)) {
+      for (const name of ['reportedUplink', 'protectionSettings']) if (Object.hasOwn(input, name)) permitted.push(name);
+    }
     const optionalPortFields = ['packetCounterUnit', 'counterObservedAt', ...PACKET_COUNTERS];
     exactKeys(input, permitted, entry.kind === 'portObservation' ? permitted.filter(key => !optionalPortFields.includes(key)) : permitted);
     for (const key of ['projectId', 'controllerId', 'siteId', 'collectorId', 'schemaVersion']) check(input[key] === TELEMETRY_SCOPE[key], 'TELEMETRY_SCOPE_MISMATCH');
@@ -215,6 +243,7 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
         }
         record.reportedUplink = projected;
       }
+      if (Object.hasOwn(input, 'protectionSettings')) record.protectionSettings = protectionSettings(input.protectionSettings, observedAt, now);
       path = `${SITE}/observations/${input.observationId}`;
     } else if (entry.kind === 'portObservation') {
       const deviceId = reference(input.deviceId); check(Number.isInteger(input.portIdx) && input.portIdx >= 1 && input.portIdx <= MAX_PORTS);
@@ -254,7 +283,7 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
     } else if (entry.kind === 'report') {
       check(input.reportId === `${TELEMETRY_SCOPE.collectorId}-latest` && input.partial === request.partial &&
         input.coverage === 'controller-reported adopted infrastructure and aggregate connected-client count' &&
-        input.intrusionMonitoring === 'not provided by this collector');
+        ['not provided by this collector','site configuration only; intrusion events not collected'].includes(input.intrusionMonitoring));
       Object.assign(record, {reportId: input.reportId, partial: request.partial, coverage: input.coverage,
         intrusionMonitoring: input.intrusionMonitoring});
       path = `${TELEMETRY_DOMAIN}/reports/${input.reportId}`;
@@ -272,6 +301,14 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
   const devices = new Map(groups.device.map(r => [r.deviceId, r]));
   for (const record of [...groups.deviceObservation, ...groups.accessPoint, ...groups.radio, ...groups.radioObservation, ...groups.portObservation])
     check(devices.has(record.deviceId), 'UNBOUND_TELEMETRY_DEVICE');
+  const settingsRows = groups.deviceObservation.filter(record => record.protectionSettings);
+  if (settingsRows.length) {
+    const gateways = groups.device.filter(device => device.model === 'UXG Fiber');
+    check(settingsRows.length === 1 && gateways.length === 1 && gateways[0].deviceId === settingsRows[0].deviceId &&
+      gateways[0].status === 'ONLINE', 'UNBOUND_GATEWAY_SETTINGS');
+  }
+  check(groups.report[0].intrusionMonitoring === (settingsRows.length ? 'site configuration only; intrusion events not collected' :
+    'not provided by this collector'), 'PROTECTION_COVERAGE_MISMATCH');
   for (const record of groups.deviceObservation) {
     const device = devices.get(record.deviceId);
     if (record.reportedUplink) check(devices.get(record.reportedUplink.deviceId)?.status === 'ONLINE', 'UNBOUND_TELEMETRY_UPLINK');
