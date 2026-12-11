@@ -317,8 +317,10 @@ def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now)
     devices = snapshot.get("devices")
     if not isinstance(devices, list) or len(devices) > MAX_DEVICES:
         raise CollectorError("INVALID_DEVICE_INVENTORY")
-    if len({reference(row.get("id")) for row in devices if isinstance(row, dict)}) != len(devices):
+    device_ids = {reference(row.get("id")) for row in devices if isinstance(row, dict)}
+    if len(device_ids) != len(devices):
         raise CollectorError("INVALID_DEVICE_INVENTORY")
+    online_ids = {row["id"] for row in devices if row.get("state") == "ONLINE"}
     site_path = f"{DOMAIN}/sites/{config.site_id}"
     base = {"projectId": "AIOS-NET-UNIFI", "domain": "aiosNet", "controllerId": config.controller_id,
             "siteId": config.site_id, "sourceSystem": "UNIFI_NETWORK", "sourceVersion": source_version,
@@ -356,6 +358,20 @@ def normalize_snapshot(snapshot, config, policy, *, run_id, source_version, now)
                        "qualityFlags": flags + ["UPLINK_INTERFACE_NOT_IDENTIFIED"],
                        "sampleIntervalSeconds": policy.interval_seconds,
                        "expiresAt": observed + timedelta(days=policy.raw_retention_days)}
+        link = row.get("reportedUplink")
+        if (state == "ONLINE" and isinstance(link, dict) and isinstance(link.get("deviceId"), str) and
+                link["deviceId"] in online_ids and link["deviceId"] != device_id):
+            normalized = {"deviceId": link["deviceId"]}
+            try:
+                port_time = timestamp(link.get("portObservedAt"))
+                if timedelta(seconds=-5) <= observed - port_time <= timedelta(seconds=240):
+                    for field in ("childPort", "parentPort"):
+                        if type(link.get(field)) is int and 1 <= link[field] <= 256:
+                            normalized[field] = link[field]
+                            normalized["portObservedAt"] = port_time
+            except CollectorError:
+                pass
+            observation["reportedUplink"] = normalized
         try:
             heartbeat = timestamp(stats.get("lastHeartbeatAt"))
             if heartbeat <= now + timedelta(seconds=5):
