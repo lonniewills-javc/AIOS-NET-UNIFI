@@ -265,7 +265,8 @@ test('managed uplink is optional, scoped and source-timed from Python through ca
   await s.request('finish',payload);
   const written=[...s.db.data.values()].find(row=>row.reportedUplink).reportedUplink;
   assert.deepEqual(written,{...expected,portObservedAt:NOW});
-  assert.equal((await s.request('verify',{runId:payload.runId})).verified,true);
+  assert.deepEqual((await s.request('verify',{runId:payload.runId})).dashboardCoverage,
+    {managedUplinks:1,sourceTimedPorts:1,intrusionSettings:0,filterSettings:0});
 });
 
 test('private owner binds policy observations to one online UXG, source time and exact typed claims', async () => {
@@ -292,7 +293,8 @@ test('private owner binds policy observations to one online UXG, source time and
   assert.equal(stored.deviceId,'managed-gateway');
   assert.deepEqual(stored.protectionSettings.intrusion,{observedAt:NOW,mode:'ids',networkCount:4,enabledCategoryCount:34});
   assert.deepEqual(stored.protectionSettings.filtering,{observedAt:NOW,familyNetworkCount:4,advertisementNetworkCount:3});
-  assert.equal((await s.request('verify',{runId:payload.runId})).verified,true);
+  assert.deepEqual((await s.request('verify',{runId:payload.runId})).dashboardCoverage,
+    {managedUplinks:0,sourceTimedPorts:0,intrusionSettings:1,filterSettings:1});
 });
 
 test('expired or wrong lease cannot persist; fixed collection failure is durable and replayable', async () => {
