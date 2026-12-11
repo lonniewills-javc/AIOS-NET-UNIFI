@@ -143,6 +143,7 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
     exactKeys(entry, ['kind', 'data'], ['kind', 'data']);
     check(Object.hasOwn(FIELDS, entry.kind)); const input = entry.data;
     const permitted = [...COMMON, ...FIELDS[entry.kind]];
+    if (entry.kind === 'deviceObservation' && Object.hasOwn(input, 'reportedUplink')) permitted.push('reportedUplink');
     const optionalPortFields = ['packetCounterUnit', 'counterObservedAt', ...PACKET_COUNTERS];
     exactKeys(input, permitted, entry.kind === 'portObservation' ? permitted.filter(key => !optionalPortFields.includes(key)) : permitted);
     for (const key of ['projectId', 'controllerId', 'siteId', 'collectorId', 'schemaVersion']) check(input[key] === TELEMETRY_SCOPE[key], 'TELEMETRY_SCOPE_MISMATCH');
@@ -196,6 +197,24 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
         uptimeSeconds: number(input.uptimeSeconds), cpuUtilizationPct: number(input.cpuUtilizationPct, 0, 100),
         memoryUtilizationPct: number(input.memoryUtilizationPct, 0, 100), txThroughputBps: number(input.txThroughputBps),
         rxThroughputBps: number(input.rxThroughputBps), uplinkSpeedMbps: null, uplinkStatus: null});
+      if (Object.hasOwn(input, 'reportedUplink')) {
+        const link = input.reportedUplink;
+        exactKeys(link, ['deviceId', 'childPort', 'parentPort', 'portObservedAt'], ['deviceId']);
+        const parentId = reference(link.deviceId);
+        check(parentId !== deviceId && input.status === 'ONLINE', 'UNBOUND_TELEMETRY_UPLINK');
+        const projected = {deviceId: parentId};
+        for (const key of ['childPort', 'parentPort']) if (Object.hasOwn(link, key)) {
+          check(Number.isInteger(link[key]) && link[key] >= 1 && link[key] <= 256, 'INVALID_UPLINK_PORT');
+          projected[key] = link[key];
+        }
+        check(Object.hasOwn(link, 'portObservedAt') === (Object.hasOwn(link, 'childPort') || Object.hasOwn(link, 'parentPort')), 'INVALID_UPLINK_PORT');
+        if (Object.hasOwn(link, 'portObservedAt')) {
+          const time = date(link.portObservedAt);
+          check(observedAt - time >= -5000 && observedAt - time <= LEASE_MS, 'SOURCE_TIME_OUT_OF_RANGE');
+          projected.portObservedAt = time;
+        }
+        record.reportedUplink = projected;
+      }
       path = `${SITE}/observations/${input.observationId}`;
     } else if (entry.kind === 'portObservation') {
       const deviceId = reference(input.deviceId); check(Number.isInteger(input.portIdx) && input.portIdx >= 1 && input.portIdx <= MAX_PORTS);
@@ -255,6 +274,7 @@ function normalizedBundle(request, policy, now, collectorSourceCommit, sourcePin
     check(devices.has(record.deviceId), 'UNBOUND_TELEMETRY_DEVICE');
   for (const record of groups.deviceObservation) {
     const device = devices.get(record.deviceId);
+    if (record.reportedUplink) check(devices.get(record.reportedUplink.deviceId)?.status === 'ONLINE', 'UNBOUND_TELEMETRY_UPLINK');
     check(record.status === device.status && (record.apId !== null) === (device.deviceType === 'access-point'));
   }
   const accessPoints = new Map(groups.accessPoint.map(r => [r.apId, r]));
