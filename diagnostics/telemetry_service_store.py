@@ -151,6 +151,8 @@ class ServiceBusStore:
         else:
             fields = {"observedAt": bundle.get("observedAt"), "partial": bundle.get("partial"),
                       "counts": bundle.get("counts"), "records": path_free_records(bundle)}
+            if "intrusionPage" in bundle:
+                fields["intrusionPage"] = bundle["intrusionPage"]
         result = self._call("finish", runId=run_id, attemptId=attempt_id, **fields)
         if result.get("state") not in ("succeeded", "partial", "failed", "replayed"):
             raise TelemetryServiceError("TELEMETRY_SERVICE_RESPONSE_INVALID")
