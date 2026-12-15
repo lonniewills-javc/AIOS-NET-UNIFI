@@ -771,7 +771,20 @@ def collect_once(config, store, client, *, scheduled_at=None, clock=utcnow):
         snapshot = client.snapshot(config.source_site_id, include_clients=False, inventory_only=False, include_switch_ports=True)
         if bound_default_site and snapshot.get("siteId") == config.source_site_id:
             snapshot["protectionSettings"] = client.gateway_settings()
+        intrusion_enabled = (isinstance(client, ConfiguredUniFi) and client.base is None
+                             and bound_default_site and snapshot.get("siteId") == config.source_site_id
+                             and os.environ.get("JAVC_INTRUSION_NOTICES") == "enabled")
+        page = None
+        if intrusion_enabled:
+            from intrusion_projection import verified_intrusions
+            try:
+                page = verified_intrusions(client._client().base, client.key)
+            except (OSError, ValueError, TimeoutError, KeyError, TypeError, OverflowError):
+                # A failed source is never reported as a clean page.
+                page = {"unavailable": True}
         bundle = normalize_snapshot(snapshot, config, policy, run_id=run_id, source_version=source_version, now=clock())
+        if intrusion_enabled:
+            bundle["intrusionPage"] = page
     except (HTTPError, URLError, TimeoutError, ValueError, CollectorError):
         result = store.finish(run_id, attempt_id, clock(), policy, failure="CONTROLLER_COLLECTION_FAILED")
     else:
