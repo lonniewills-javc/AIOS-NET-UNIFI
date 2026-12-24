@@ -7,8 +7,8 @@ permissions: {}
 jobs:
   verify:
     if: github.repository == 'lonniewills-javc/AIOS-NET-UNIFI' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security/debian-sudo-u9-261223'
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
     steps:
       - name: Verify public signed archive, exact package and negative integrity cases
         shell: bash
@@ -195,3 +195,121 @@ jobs:
           path: ${{ runner.temp }}/sudo-u9-public-evidence/
           retention-days: 7
           if-no-files-found: error
+
+      - name: Native ARM64 disposable offline sudo compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(id -u)" != 0
+          test "$(uname -m)" = aarch64
+          # Public Debian base manifest, architecture-specific; no operational
+          # project, repository checkout, tokens, devices, or host filesystem.
+          base=arm64v8/debian@sha256:419b787bd9e8f8f0228a16dfcac9bf92cdeb73516777577dd78d8d2525af146c
+          deb="$RUNNER_TEMP/sudo-u9-public-evidence/sudo_1.9.16p2-3+deb13u9_arm64.deb"
+          expected=20989c7cfd4d4b636fdb6b6603508cbab0e52564ec63bec109f368a5fd0f7a60
+          echo "$expected  $deb" | sha256sum --check --strict
+          out="$RUNNER_TEMP/sudo-u9-virtual-lab"
+          mkdir -m 700 "$out"
+          scratch=$(mktemp -d)
+          fetch_id=
+          lab_id=
+          cleanup() {
+            if [ -n "$fetch_id" ]; then docker rm -f "$fetch_id" >/dev/null 2>&1 || true; fi
+            if [ -n "$lab_id" ]; then docker rm -f "$lab_id" >/dev/null 2>&1 || true; fi
+            rm -rf "$scratch"
+          }
+          trap cleanup EXIT
+          docker pull --platform linux/arm64 "$base"
+          test "$(docker image inspect --format '{{.Architecture}}' "$base")" = arm64
+          docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$base" > "$out/base-image.txt"
+          # Download only, using the signed distribution repositories. The
+          # candidate and downloaded packages execute only in the offline lab.
+          fetch_id=$(docker create --platform linux/arm64 --network bridge --memory 1g --pids-limit 128 \
+            "$base" sh -ec 'apt-get update -qq; apt-get -y --download-only --no-install-recommends install /tmp/sudo.deb libsss-sudo')
+          docker cp "$deb" "$fetch_id:/tmp/sudo.deb"
+          docker start -a "$fetch_id" | tee "$out/dependency-fetch.log"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$fetch_id")" = 0
+          mkdir "$scratch/archives"
+          docker cp "$fetch_id:/var/cache/apt/archives/." "$scratch/archives/"
+          mkdir "$scratch/debs"
+          cp "$deb" "$scratch/debs/sudo-candidate.deb"
+          for p in "$scratch/archives/"*.deb; do
+            [ -f "$p" ] || continue
+            cp "$p" "$scratch/debs/"
+          done
+          test "$(find "$scratch/debs" -maxdepth 1 -name '*.deb' | wc -l)" -le 100
+          test "$(du -sb "$scratch/debs" | cut -f1)" -le 200000000
+          (
+            cd "$scratch/debs"
+            for p in *.deb; do
+              printf '%s ' "$(sha256sum "$p" | cut -d' ' -f1)"
+              dpkg-deb -f "$p" Package Version Architecture | tr '\n' ' '
+              printf '\n'
+            done
+          ) > "$out/dependency-lock.txt"
+          cat > "$scratch/lab.sh" <<'SH'
+          #!/bin/sh
+          set -eu
+          test "$(dpkg --print-architecture)" = arm64
+          # Verify no non-loopback interface exists before any package executes.
+          test "$(ls /sys/class/net)" = lo
+          test "$(sha256sum /tmp/debs/sudo-candidate.deb | cut -d' ' -f1)" = 20989c7cfd4d4b636fdb6b6603508cbab0e52564ec63bec109f368a5fd0f7a60
+          printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+          chmod 755 /usr/sbin/policy-rc.d
+          DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends install /tmp/debs/*.deb
+          test "$(dpkg-query -W -f='${Version}' sudo)" = '1.9.16p2-3+deb13u9'
+          test "$(dpkg-query -W -f='${db:Status-Status}' libsss-sudo)" = installed
+          test -z "$(dpkg --audit)"
+          for p in /proc/[0-9]*/comm; do
+            [ -r "$p" ] || continue
+            case "$(cat "$p" 2>/dev/null || true)" in sssd|sssd_*) exit 1;; esac
+          done
+          useradd -m labadmin
+          useradd -m labdenied
+          printf 'labadmin ALL=(root) NOPASSWD: /usr/bin/id -u\n' > /etc/sudoers.d/lab
+          chmod 440 /etc/sudoers.d/lab
+          /usr/sbin/visudo -c
+          printf 'PASS valid sudoers\n'
+          printf 'bad invalid sudoers [\n' > /tmp/bad-sudoers
+          if /usr/sbin/visudo -cf /tmp/bad-sudoers >/dev/null 2>&1; then exit 1; fi
+          printf 'PASS invalid sudoers rejected\n'
+          cp /etc/nsswitch.conf /tmp/nsswitch.original
+          for order in 'files sss' 'sss files'; do
+            sed '/^sudoers:/d' /tmp/nsswitch.original > /etc/nsswitch.conf
+            printf '\nsudoers: %s\n' "$order" >> /etc/nsswitch.conf
+            test "$(runuser -u labadmin -- /usr/bin/sudo -n /usr/bin/id -u)" = 0
+            printf 'PASS authorized synthetic admin: %s; SSSD stopped\n' "$order"
+            if runuser -u labdenied -- /usr/bin/sudo -n /usr/bin/id -u >/dev/null 2>&1; then exit 1; fi
+            printf 'PASS unauthorized synthetic user rejected: %s\n' "$order"
+            if runuser -u labadmin -- /usr/bin/sudo -n /usr/bin/true >/dev/null 2>&1; then exit 1; fi
+            printf 'PASS unlisted command rejected: %s\n' "$order"
+          done
+          cp /tmp/nsswitch.original /etc/nsswitch.conf
+          /usr/sbin/visudo -c
+          dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | sort > /tmp/installed-graph.txt
+          printf 'PASS virtual clean install, local sudo policy and SSSD-stopped regression\n'
+          SH
+          # No bind mounts, no shared namespaces, no privileged mode, no
+          # credentials. Root only INSIDE the disposable test container for
+          # package install and synthetic account setup; sudo is tested as a
+          # non-root synthetic user. Docker default seccomp is retained.
+          sh -n "$scratch/lab.sh"
+          lab_id=$(docker create --platform linux/arm64 --network none --memory 1g --pids-limit 128 \
+            "$base" sh /tmp/lab.sh)
+          docker inspect --format '{{json .HostConfig}}' "$lab_id" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["NetworkMode"]=="none" and not x["Privileged"] and not x.get("Binds") and not x.get("Mounts") and x.get("PidMode")!="host" and x.get("IpcMode")!="host" and x.get("UTSMode")!="host"; print("network none, no binds, no privileged or host namespaces")' > "$out/isolation.txt"
+          docker cp "$scratch/debs" "$lab_id:/tmp/debs"
+          docker cp "$scratch/lab.sh" "$lab_id:/tmp/lab.sh"
+          docker start -a "$lab_id" | tee "$out/lab.log"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$lab_id")" = 0
+          docker cp "$lab_id:/tmp/installed-graph.txt" "$out/installed-graph.txt"
+          printf '%s\n' 'ARM64 virtual compatibility only; clean install, not RFID hardware or u2 upgrade; no physical recovery, live deployment or production qualification.' > "$out/scope.txt"
+          printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$expected" > "$out/source-and-candidate.txt"
+      - name: Retain virtual laboratory evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-sudo-u9-virtual-lab
+          path: ${{ runner.temp }}/sudo-u9-virtual-lab/
+          retention-days: 7
+          if-no-files-found: ignore
