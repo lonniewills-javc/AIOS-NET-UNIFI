@@ -329,3 +329,93 @@ jobs:
           path: ${{ runner.temp }}/sudo-u9-virtual-lab/
           retention-days: 7
           if-no-files-found: ignore
+
+  historical-baseline:
+    # Independent evidence job: keep the verified u9 qualification unchanged.
+    if: github.repository == 'lonniewills-javc/AIOS-NET-UNIFI' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security/debian-sudo-u9-261223'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Recover exact historical u2 binary from public Debian snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(id -u)" != 0
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess, tempfile, urllib.parse
+          # CR-AIOS-261130-002 / JAVC-EDGE-SUDO-DSA-6727-1.
+          # Debian's published package download metadata supplies the independent
+          # SHA256 and byte length. Snapshot SHA1 is a locator, never a trust pin.
+          version = '1.9.16p2-3+deb13u2'
+          expected = '907d333f72f3369b2ceda64dbcfccf0dc515543b76ac68d5c901e309f118709b'
+          size = 1991796
+          root = 'https://snapshot.debian.org'
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'sudo-u2-historical-evidence'
+          out.mkdir(mode=0o700, exist_ok=False)
+          receipt = dict(finding='JAVC-EDGE-SUDO-DSA-6727-1', version=version, architecture='arm64',
+                         expectedSHA256=expected, expectedBytes=size, sourceSHA=os.environ['GITHUB_SHA'],
+                         actualBytesVerified=False, installed=False, hardwareQualified=False, productionMutation=False)
+          def require(condition, reason):
+              if not condition:
+                  raise ValueError(reason)
+          def locator(obj):
+              rows = obj.get('result')
+              require(isinstance(rows,list), 'INVALID_SNAPSHOT_RESPONSE')
+              matches = {r.get('hash') for r in rows if isinstance(r,dict) and r.get('architecture')=='arm64'}
+              require(len(matches)==1, 'EXACT_ARM64_LOCATOR_NOT_UNIQUE')
+              digest = matches.pop()
+              require(isinstance(digest,str) and re.fullmatch(r'[0-9a-f]{40}',digest), 'INVALID_LOCATOR')
+              return digest
+          def verified(data, expected_size, expected_hash):
+              require(len(data)==expected_size, 'SIZE_MISMATCH')
+              require(hashlib.sha256(data).hexdigest()==expected_hash, 'SHA256_MISMATCH')
+          def rejects(fn,*args):
+              try: fn(*args)
+              except ValueError: return
+              raise AssertionError('NEGATIVE_ACCEPTED')
+          fake='a'*40
+          assert locator({'result':[{'architecture':'arm64','hash':fake}]})==fake
+          rejects(locator,{'result':[{'architecture':'amd64','hash':fake}]})
+          rejects(locator,{'result':[{'architecture':'arm64','hash':fake},{'architecture':'arm64','hash':'b'*40}]})
+          rejects(locator,{'result':[{'architecture':'arm64','hash':'../bad'}]})
+          verified(b'abc',3,hashlib.sha256(b'abc').hexdigest())
+          rejects(verified,b'abc',2,hashlib.sha256(b'abc').hexdigest())
+          rejects(verified,b'abc',3,'0'*64)
+          receipt['negativeCasesPassed']=5
+          def fetch(url,dst,cap):
+              require(urllib.parse.urlparse(url).netloc=='snapshot.debian.org','UNEXPECTED_HOST')
+              subprocess.run(['curl','--proto','=https','--fail','--silent','--show-error',
+                              '--connect-timeout','10','--max-time','60','--max-filesize',str(cap),
+                              '--output',str(dst),url],check=True)
+              require(0<dst.stat().st_size<=cap,'DOWNLOAD_BOUND')
+              return dst.read_bytes()
+          try:
+              with tempfile.TemporaryDirectory() as d:
+                  tmp=pathlib.Path(d)
+                  receipt['stage']='SNAPSHOT_LOCATOR'
+                  raw=fetch(root+'/mr/binary/sudo/'+urllib.parse.quote(version,safe='')+'/binfiles',tmp/'index.json',65536)
+                  digest=locator(json.loads(raw))
+                  receipt['snapshotLocatorSHA1']=digest
+                  receipt['stage']='BINARY_DOWNLOAD'
+                  deb=tmp/'baseline.deb'
+                  data=fetch(root+'/file/'+digest,deb,size)
+                  receipt['stage']='INDEPENDENT_SHA256'
+                  verified(data,size,expected)
+                  for field,value in [('Package','sudo'),('Version',version),('Architecture','arm64')]:
+                      require(subprocess.check_output(['dpkg-deb','-f',str(deb),field],text=True).strip()==value,'CONTROL_MISMATCH')
+                  receipt.update(stage='VERIFIED',actualBytesVerified=True,actualSHA256=hashlib.sha256(data).hexdigest(),actualBytes=len(data))
+                  (out/('sudo_'+version+'_arm64.deb')).write_bytes(data)
+          finally:
+              (out/'receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+              print(json.dumps(receipt,indent=2))
+          PY
+      - name: Retain historical baseline receipt and verified bytes only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-sudo-u2-historical-evidence
+          path: ${{ runner.temp }}/sudo-u2-historical-evidence/
+          retention-days: 7
+          if-no-files-found: error
