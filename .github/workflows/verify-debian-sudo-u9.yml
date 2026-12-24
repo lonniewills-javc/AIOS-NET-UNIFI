@@ -108,6 +108,7 @@ jobs:
           package_pin(fixture)
           rejects(package_pin, fixture.replace(expected, '0' * 64))
           rejects(package_pin, fixture.replace('Architecture: arm64', 'Architecture: amd64'))
+          rejects(package_pin, fixture.replace(version, '1.9.16p2-3+deb13u8'))
           rejects(package_pin, fixture + '\n' + fixture)
           pin = f'SHA256:\n {"a" * 64} 123 {index_path}\n'
           assert index_pin(pin) == (123, 'a' * 64)
@@ -123,23 +124,31 @@ jobs:
               verify_bytes(data, 179244, keyring_sha)
               # Extraction of the public, hash-verified keyring only; no maintainer scripts run.
               subprocess.run(['dpkg-deb', '-x', str(key_deb), str(tmp / 'keys')], check=True)
-              key = tmp / 'keys/usr/share/keyrings/debian-archive-trixie-security-automatic.pgp'
-              if not key.is_file():
-                  key = tmp / 'keys/usr/share/keyrings/debian-archive-trixie-security-automatic.gpg'
-              require(key.is_file() and key.resolve().is_relative_to(tmp.resolve()), 'KEY_MISSING')
-              keyinfo = subprocess.check_output(['gpg', '--batch', '--with-colons', '--show-keys',
-                                                 str(key)], env=env, text=True)
-              pubs = [line for line in keyinfo.splitlines() if line.startswith('pub:')]
-              fprs = [line.split(':')[9] for line in keyinfo.splitlines() if line.startswith('fpr:')]
-              require(len(pubs) == 1 and fprs and fprs[0] == primary, 'SIGNING_KEY_MISMATCH')
+              # Security InRelease currently carries two signatures. Validate both
+              # official security keys from the hash-pinned Debian keyring;
+              # require the current trixie security signature, not only the old key.
+              previous = '05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0'
+              key_args = []
+              for suite, fingerprint in [('trixie', primary), ('bookworm', previous)]:
+                  key = tmp / f'keys/usr/share/keyrings/debian-archive-{suite}-security-automatic.pgp'
+                  if not key.is_file():
+                      key = key.with_suffix('.gpg')
+                  require(key.is_file() and key.resolve().is_relative_to(tmp.resolve()), 'KEY_MISSING')
+                  keyinfo = subprocess.check_output(['gpg', '--batch', '--with-colons', '--show-keys',
+                                                     str(key)], env=env, text=True)
+                  pubs = [line for line in keyinfo.splitlines() if line.startswith('pub:')]
+                  fprs = [line.split(':')[9] for line in keyinfo.splitlines() if line.startswith('fpr:')]
+                  require(len(pubs) == 1 and fprs and fprs[0] == fingerprint, 'SIGNING_KEY_MISMATCH')
+                  key_args.extend(['--keyring', str(key)])
               signed = out / 'InRelease'
               fetch(dist + 'InRelease', signed, 1_000_000)
               clear = tmp / 'Release'
-              sig = subprocess.check_output(['gpgv', '--keyring', str(key), '--status-fd', '1',
+              sig = subprocess.check_output(['gpgv', *key_args, '--status-fd', '1',
                                              '--output', str(clear), str(signed)], env=env, text=True)
               valid = [line.split() for line in sig.splitlines() if line.startswith('[GNUPG:] VALIDSIG ')]
-              require(valid and all(line[2] == primary or line[-1] == primary for line in valid)
-                      and not re.search(r'\[GNUPG:\] (?:BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)', sig),
+              signers = {line[-1] for line in valid}
+              require(primary in signers and signers.issubset({primary, previous})
+                      and not re.search(r'\[GNUPG:\] (?:BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY)', sig),
                       'SIGNATURE_NOT_VERIFIED')
               release = clear.read_text()
               header = fields(release.split('SHA256:')[0])
@@ -169,7 +178,8 @@ jobs:
                              architecture='arm64', packageSHA256=expected, packageBytes=len(data),
                              signedIndexSHA256=digest, signedIndexBytes=size,
                              inReleaseSHA256=hashlib.sha256(signed.read_bytes()).hexdigest(),
-                             signingPrimaryFingerprint=primary, keyringSHA256=keyring_sha,
+                             signingPrimaryFingerprint=primary, verifiedSigningPrimaryFingerprints=sorted(signers),
+                             keyringSHA256=keyring_sha,
                              archiveIssued=issued.isoformat(), archiveExpires=expires.isoformat(),
                              observedAt=now.isoformat(), sourceSHA=os.environ['GITHUB_SHA'],
                              run=os.environ['GITHUB_RUN_ID'], negativeIntegrityCases=7,
