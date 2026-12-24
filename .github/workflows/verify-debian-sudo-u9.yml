@@ -419,3 +419,154 @@ jobs:
           path: ${{ runner.temp }}/sudo-u2-historical-evidence/
           retention-days: 7
           if-no-files-found: error
+
+  historical-upgrade:
+    # Actual u2 -> u9 transition in a disposable ARM64 environment, not an RFID
+    # installation or a physical console recovery qualification.
+    needs: [verify, historical-baseline]
+    if: github.repository == 'lonniewills-javc/AIOS-NET-UNIFI' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'security/debian-sudo-u9-261223'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Read verified historical package from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: debian-sudo-u2-historical-evidence
+          path: ${{ runner.temp }}/u2-input
+      - name: Read verified patched package from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: debian-sudo-u9-public-qualification
+          path: ${{ runner.temp }}/u9-input
+      - name: Execute exact offline ARM64 in-place upgrade and policy recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(id -u)" != 0
+          test "$(uname -m)" = aarch64
+          base=arm64v8/debian@sha256:419b787bd9e8f8f0228a16dfcac9bf92cdeb73516777577dd78d8d2525af146c
+          old="$RUNNER_TEMP/u2-input/sudo_1.9.16p2-3+deb13u2_arm64.deb"
+          new="$RUNNER_TEMP/u9-input/sudo_1.9.16p2-3+deb13u9_arm64.deb"
+          oldhash=907d333f72f3369b2ceda64dbcfccf0dc515543b76ac68d5c901e309f118709b
+          newhash=20989c7cfd4d4b636fdb6b6603508cbab0e52564ec63bec109f368a5fd0f7a60
+          echo "$oldhash  $old" | sha256sum --check --strict
+          echo "$newhash  $new" | sha256sum --check --strict
+          out="$RUNNER_TEMP/sudo-u2-u9-upgrade"
+          mkdir -m 700 "$out"
+          scratch=$(mktemp -d)
+          fetch_id=
+          lab_id=
+          cleanup() {
+            if [ -n "$fetch_id" ]; then docker rm -f "$fetch_id" >/dev/null 2>&1 || true; fi
+            if [ -n "$lab_id" ]; then docker rm -f "$lab_id" >/dev/null 2>&1 || true; fi
+            rm -rf "$scratch"
+          }
+          trap cleanup EXIT
+          docker pull --platform linux/arm64 "$base"
+          test "$(docker image inspect --format '{{.Architecture}}' "$base")" = arm64
+          docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$base" > "$out/base-image.txt"
+          # Networked phase only fetches packages against signed apt sources.
+          # Neither old nor new sudo executes in this phase.
+          fetch_id=$(docker create --platform linux/arm64 --network bridge --memory 1g --pids-limit 128 \
+            "$base" sh -ec 'apt-get update -qq; apt-get -y --download-only --no-install-recommends install /tmp/sudo.deb libsss-sudo')
+          docker cp "$new" "$fetch_id:/tmp/sudo.deb"
+          docker start -a "$fetch_id" | tee "$out/dependency-fetch.log"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$fetch_id")" = 0
+          mkdir "$scratch/archives" "$scratch/deps"
+          docker cp "$fetch_id:/var/cache/apt/archives/." "$scratch/archives/"
+          for p in "$scratch/archives/"*.deb; do
+            [ -f "$p" ] || continue
+            if [ "$(dpkg-deb -f "$p" Package)" = sudo ]; then
+              echo "$newhash  $p" | sha256sum --check --strict
+              continue
+            fi
+            cp "$p" "$scratch/deps/"
+          done
+          test "$(find "$scratch/deps" -maxdepth 1 -name '*.deb' | wc -l)" = 3
+          cat > "$scratch/expected-deps" <<'HASHES'
+          3ed23559e6d228f7bd1a28721298f67c31ca3b122ad73208f516899f176504eb
+          6450777f5edad013794b8414f3f45296eef00f0855b18460b7eab6904334ca45
+          6e5ec85de21bd5f489327e6d2c85c2825e82ff6f4581dc936704d022a1f164af
+          HASHES
+          for p in "$scratch/deps/"*.deb; do sha256sum "$p" | cut -d' ' -f1; done | sort > "$scratch/actual-deps"
+          diff -u "$scratch/expected-deps" "$scratch/actual-deps"
+          cp "$scratch/actual-deps" "$out/dependency-sha256.txt"
+          cat > "$scratch/lab.sh" <<'SH'
+          #!/bin/sh
+          set -eu
+          test "$(dpkg --print-architecture)" = arm64
+          test "$(ls /sys/class/net)" = lo
+          test "$(sha256sum /tmp/u2.deb | cut -d' ' -f1)" = 907d333f72f3369b2ceda64dbcfccf0dc515543b76ac68d5c901e309f118709b
+          test "$(sha256sum /tmp/u9.deb | cut -d' ' -f1)" = 20989c7cfd4d4b636fdb6b6603508cbab0e52564ec63bec109f368a5fd0f7a60
+          if dpkg-query -W -f='${db:Status-Status}' sudo 2>/dev/null | grep -qx installed; then exit 1; fi
+          printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+          chmod 755 /usr/sbin/policy-rc.d
+          DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/deps/*.deb /tmp/u2.deb
+          test "$(dpkg-query -W -f='${Version}' sudo)" = '1.9.16p2-3+deb13u2'
+          test -z "$(dpkg --audit)"
+          useradd -m labadmin
+          useradd -m labdenied
+          printf 'labadmin ALL=(root) NOPASSWD: /usr/bin/id -u\n' > /etc/sudoers.d/lab
+          chmod 440 /etc/sudoers.d/lab
+          cp /etc/sudoers.d/lab /tmp/lab-policy.original
+          /usr/sbin/visudo -c
+          test "$(runuser -u labadmin -- /usr/bin/sudo -n /usr/bin/id -u)" = 0
+          if runuser -u labdenied -- /usr/bin/sudo -n /usr/bin/id -u >/dev/null 2>&1; then exit 1; fi
+          printf 'PASS historical u2 baseline and synthetic policy\n'
+          DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/u9.deb
+          test "$(dpkg-query -W -f='${Version}' sudo)" = '1.9.16p2-3+deb13u9'
+          test -z "$(dpkg --audit)"
+          cmp /tmp/lab-policy.original /etc/sudoers.d/lab
+          /usr/sbin/visudo -c
+          test "$(runuser -u labadmin -- /usr/bin/sudo -n /usr/bin/id -u)" = 0
+          if runuser -u labdenied -- /usr/bin/sudo -n /usr/bin/id -u >/dev/null 2>&1; then exit 1; fi
+          if runuser -u labadmin -- /usr/bin/sudo -n /usr/bin/true >/dev/null 2>&1; then exit 1; fi
+          printf 'PASS actual u2-to-u9 upgrade and retained policy\n'
+          for p in /proc/[0-9]*/comm; do
+            [ -r "$p" ] || continue
+            case "$(cat "$p" 2>/dev/null || true)" in sssd|sssd_*) exit 1;; esac
+          done
+          cp /etc/nsswitch.conf /tmp/nsswitch.original
+          for order in 'files sss' 'sss files'; do
+            sed '/^sudoers:/d' /tmp/nsswitch.original > /etc/nsswitch.conf
+            printf '\nsudoers: %s\n' "$order" >> /etc/nsswitch.conf
+            test "$(runuser -u labadmin -- /usr/bin/sudo -n /usr/bin/id -u)" = 0
+            if runuser -u labdenied -- /usr/bin/sudo -n /usr/bin/id -u >/dev/null 2>&1; then exit 1; fi
+            printf 'PASS upgraded SSSD-stopped policy: %s\n' "$order"
+          done
+          cp /tmp/nsswitch.original /etc/nsswitch.conf
+          # Emulate recovery via the already-held disposable container root,
+          # not sudo and not a physical device console or vulnerable downgrade.
+          printf 'bad invalid sudoers [\n' > /etc/sudoers.d/lab
+          if /usr/sbin/visudo -c >/dev/null 2>&1; then exit 1; fi
+          install -m 0440 -o root -g root /tmp/lab-policy.original /etc/sudoers.d/lab
+          /usr/sbin/visudo -c
+          cmp /tmp/lab-policy.original /etc/sudoers.d/lab
+          test "$(runuser -u labadmin -- /usr/bin/sudo -n /usr/bin/id -u)" = 0
+          if runuser -u labdenied -- /usr/bin/sudo -n /usr/bin/id -u >/dev/null 2>&1; then exit 1; fi
+          test "$(dpkg-query -W -f='${Version}' sudo)" = '1.9.16p2-3+deb13u9'
+          printf 'PASS virtual policy rescue without vulnerable downgrade\n'
+          dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | sort > /tmp/installed-graph.txt
+          SH
+          sh -n "$scratch/lab.sh"
+          lab_id=$(docker create --platform linux/arm64 --network none --memory 1g --pids-limit 128 "$base" sh /tmp/lab.sh)
+          docker inspect --format '{{json .HostConfig}}' "$lab_id" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["NetworkMode"]=="none" and not x["Privileged"] and not x.get("Binds") and not x.get("Mounts") and x.get("PidMode")!="host" and x.get("IpcMode")!="host" and x.get("UTSMode")!="host"; print("network none, no binds, no privileged or host namespaces")' > "$out/isolation.txt"
+          docker cp "$scratch/deps" "$lab_id:/tmp/deps"
+          docker cp "$old" "$lab_id:/tmp/u2.deb"
+          docker cp "$new" "$lab_id:/tmp/u9.deb"
+          docker cp "$scratch/lab.sh" "$lab_id:/tmp/lab.sh"
+          docker start -a "$lab_id" | tee "$out/lab.log"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$lab_id")" = 0
+          docker cp "$lab_id:/tmp/installed-graph.txt" "$out/installed-graph.txt"
+          printf '%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$oldhash" "$newhash" > "$out/source-and-candidates.txt"
+          printf '%s\n' 'Actual virtual in-place upgrade and synthetic policy rescue only. No RFID hardware, physical console, reader continuity, live installation or production qualification.' > "$out/scope.txt"
+      - name: Retain in-place upgrade qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-sudo-u2-u9-upgrade
+          path: ${{ runner.temp }}/sudo-u2-u9-upgrade/
+          retention-days: 7
+          if-no-files-found: warn
