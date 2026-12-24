@@ -236,6 +236,11 @@ jobs:
           cp "$deb" "$scratch/debs/sudo-candidate.deb"
           for p in "$scratch/archives/"*.deb; do
             [ -f "$p" ] || continue
+            if [ "$(dpkg-deb -f "$p" Package)" = sudo ]; then
+              # APT may fetch a second copy of the already authenticated candidate.
+              echo "$expected  $p" | sha256sum --check --strict
+              continue
+            fi
             cp "$p" "$scratch/debs/"
           done
           test "$(find "$scratch/debs" -maxdepth 1 -name '*.deb' | wc -l)" -le 100
@@ -248,6 +253,16 @@ jobs:
               printf '\n'
             done
           ) > "$out/dependency-lock.txt"
+          # Pin the complete four-package closure observed on the first run.
+          cat > "$scratch/expected-hashes" <<'HASHES'
+          20989c7cfd4d4b636fdb6b6603508cbab0e52564ec63bec109f368a5fd0f7a60
+          3ed23559e6d228f7bd1a28721298f67c31ca3b122ad73208f516899f176504eb
+          6450777f5edad013794b8414f3f45296eef00f0855b18460b7eab6904334ca45
+          6e5ec85de21bd5f489327e6d2c85c2825e82ff6f4581dc936704d022a1f164af
+          HASHES
+          cut -d' ' -f1 "$out/dependency-lock.txt" | sort > "$scratch/actual-hashes"
+          diff -u "$scratch/expected-hashes" "$scratch/actual-hashes"
+          printf 'PASS exact four-package closure\n' > "$out/closure.txt"
           cat > "$scratch/lab.sh" <<'SH'
           #!/bin/sh
           set -eu
@@ -257,7 +272,8 @@ jobs:
           test "$(sha256sum /tmp/debs/sudo-candidate.deb | cut -d' ' -f1)" = 20989c7cfd4d4b636fdb6b6603508cbab0e52564ec63bec109f368a5fd0f7a60
           printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
           chmod 755 /usr/sbin/policy-rc.d
-          DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends install /tmp/debs/*.deb
+          # All dependencies are now exact local archives. dpkg does not fetch.
+          DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/debs/*.deb
           test "$(dpkg-query -W -f='${Version}' sudo)" = '1.9.16p2-3+deb13u9'
           test "$(dpkg-query -W -f='${db:Status-Status}' libsss-sudo)" = installed
           test -z "$(dpkg --audit)"
